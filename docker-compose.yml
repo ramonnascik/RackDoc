@@ -1,0 +1,36 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-rackdoc}
+      POSTGRES_USER: ${POSTGRES_USER:-rackdoc}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Configure POSTGRES_PASSWORD in .env}
+    volumes: [postgres_data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-rackdoc} -d ${POSTGRES_DB:-rackdoc}"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+    networks: [backend]
+  api:
+    build: ./backend
+    restart: unless-stopped
+    env_file: .env
+    depends_on:
+      db: {condition: service_healthy}
+    volumes: ["./backend:/app"]
+    command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
+    networks: [backend, frontend]
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    depends_on: [api]
+    ports: ["8080:80"]
+    networks: [frontend]
+volumes:
+  postgres_data:
+networks:
+  backend:
+    internal: true
+  frontend:

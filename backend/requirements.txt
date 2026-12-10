@@ -1,0 +1,9 @@
+fastapi==0.115.12
+uvicorn[standard]==0.34.0
+SQLAlchemy==2.0.38
+psycopg[binary]==3.2.5
+alembic==1.14.1
+pydantic-settings==2.7.1
+PyJWT==2.10.1
+pwdlib[argon2]==0.2.1
+PyYAML==6.0.2
