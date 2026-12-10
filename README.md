@@ -1,7 +1,5 @@
 # RackDoc
 
-> **V8** — Cadastro de equipamento guiado pelo modelo, seleção de U em lista (bloqueia ocupados), avisos em toast, rack alinhado ao U e tela de detalhes do site (foto, salas, racks e mini mapa). Rode `docker compose up --build` para aplicar a migração 0007.
-
 Sistema web para documentação e gerenciamento de infraestrutura de Datacenter, permitindo controle de sites, salas, racks, equipamentos físicos, máquinas virtuais, conexões, inventário de hardware, IPAM e topologia visual.
 
 ## Principais funcionalidades
