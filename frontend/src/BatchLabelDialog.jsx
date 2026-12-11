@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import {
   DEFAULT_LENGTH, DEFAULT_TAPE, LENGTH_PRESETS, MAX_LENGTH, MIN_LENGTH, TAPE_WIDTHS,
   buildLabelSVG, clampLength, downloadApiFile, labelGeometry, lbxBatchUrl, printBatchLabels,
+  svgDataUrl,
 } from './label';
 
 // Lote: previa de todas as conexoes listadas (ja filtradas pela busca da tabela)
@@ -81,7 +82,9 @@ export default function BatchLabelDialog({ cables, onClose }) {
 
         <div className="batch-grid">
           {svgs.slice(0, 12).map((svg, index) => (
-            <div className="batch-card" key={index} dangerouslySetInnerHTML={{ __html: svg }} />
+            <div className="batch-card" key={index}>
+              <img src={svgDataUrl(svg)} alt={`Etiqueta ${index + 1}`} />
+            </div>
           ))}
         </div>
         {svgs.length > 12 && <p className="label-hint">Prévia das 12 primeiras. A impressão inclui todas as {svgs.length}.</p>}

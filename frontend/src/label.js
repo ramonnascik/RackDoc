@@ -175,6 +175,10 @@ export function buildLabelSVG(cable, {
     + '</svg>';
 }
 
+export function svgDataUrl(svg) {
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
 export function pngSizeFor(geo) {
   return { width: geo.pxW, height: geo.pxH };
 }

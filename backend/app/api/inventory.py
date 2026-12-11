@@ -203,15 +203,30 @@ def public_connection(token:str,db:Session=Depends(get_db)):
 def connections(db:Session=Depends(get_db),user=Depends(get_current_user)):return db.query(Connection).order_by(Connection.id.desc()).all()
 
 def _label_origin(request:Request,origin:str)->str:
-    if origin: return origin.rstrip('/')
-    return str(request.base_url).rstrip('/')
+    if origin:
+        try: return ptouch.clean_origin(origin)
+        except ValueError as exc: raise HTTPException(400,f'Origem inválida para a etiqueta: {exc}')
+    return ptouch.clean_origin(str(request.base_url))
+
+MAX_BATCH_CONNECTIONS=500
+
+def _cables_for_labels(db:Session,objects:list[Connection])->list[dict]:
+    """Monta os cabos com 3 consultas no total, sem 4 db.get por conexão."""
+    if not objects: return []
+    interface_ids={iid for obj in objects for iid in (obj.source_interface_id,obj.destination_interface_id)}
+    interfaces={i.id:i for i in db.query(DeviceInterface).filter(DeviceInterface.id.in_(interface_ids)).all()}
+    device_ids={i.device_id for i in interfaces.values()}
+    devices={d.id:d for d in db.query(Device).filter(Device.id.in_(device_ids)).all()}
+    def side(interface_id):
+        interface=interfaces.get(interface_id)
+        device=devices.get(interface.device_id) if interface else None
+        return {'device':device.name if device else '—','port':interface.name if interface else '—'}
+    return [{'id':obj.id,'label':obj.label,'medium':obj.medium,'public_token':obj.public_token,
+             'source':side(obj.source_interface_id),'destination':side(obj.destination_interface_id)}
+            for obj in objects]
 
 def _cable_for_label(db:Session,obj:Connection)->dict:
-    a=db.get(DeviceInterface,obj.source_interface_id); b=db.get(DeviceInterface,obj.destination_interface_id)
-    da=db.get(Device,a.device_id) if a else None; dbb=db.get(Device,b.device_id) if b else None
-    return {'id':obj.id,'label':obj.label,'medium':obj.medium,'public_token':obj.public_token,
-            'source':{'device':da.name if da else '—','port':a.name if a else '—'},
-            'destination':{'device':dbb.name if dbb else '—','port':b.name if b else '—'}}
+    return _cables_for_labels(db,[obj])[0]
 
 @router.get('/connections/{oid}/label.lbx')
 def connection_label_lbx(oid:int,request:Request,width:float=24,length:float|None=None,size:str='',origin:str='',
@@ -232,13 +247,15 @@ def connection_labels_ptouch_batch(request:Request,ids:str='',q:str='',width:flo
     query=db.query(Connection)
     wanted={int(x) for x in ids.split(',') if x.strip().isdigit()}
     if wanted: query=query.filter(Connection.id.in_(wanted))
-    cables=[_cable_for_label(db,c) for c in query.order_by(Connection.id).all()]
+    cables=_cables_for_labels(db,query.order_by(Connection.id).all())
     term=(q or '').strip().lower()
     if term:
         cables=[c for c in cables if term in ' '.join(str(v) for side in ('source','destination')
                 for v in (c[side]['device'],c[side]['port'])).lower()
                 or term in str(c['label']).lower() or term in str(c['medium']).lower()]
     if not cables: raise HTTPException(404,'Nenhuma conexão encontrada para as etiquetas')
+    if len(cables)>MAX_BATCH_CONNECTIONS:
+        raise HTTPException(400,f'O lote aceita no máximo {MAX_BATCH_CONNECTIONS} conexões por requisição; refine a busca ou selecione menos cabos')
     data=ptouch.build_batch_zip(cables,tape,length_mm,_label_origin(request,origin))
     return Response(data,media_type='application/zip',
                     headers={'Content-Disposition':f'attachment; filename="rackdoc-ptouch-lote-{length_mm:g}x{tape}mm.zip"'})

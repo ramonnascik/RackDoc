@@ -33,6 +33,7 @@ import re
 import unicodedata
 import zipfile
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 from xml.sax.saxutils import escape, quoteattr
 
 MM_TO_PT = 72.0 / 25.4
@@ -90,6 +91,33 @@ def normalize(tape, length) -> tuple[int, float]:
         size = DEFAULT_LENGTH
     size = max(MIN_LENGTH_MM, min(MAX_LENGTH_MM, size))
     return width, round(size, 2)
+
+
+def clean_origin(value: str) -> str:
+    """Valida a origem usada no QR: somente http/https, sem caminho ou query.
+
+    A origem entra na URL publica da etiqueta; aceitar texto livre permitiria
+    ``javascript:``, quebra de linha ou redirecionamento para outro host. Devolve
+    ``esquema://host[:porta]`` normalizado ou levanta ``ValueError``.
+    """
+    text = str(value or "")
+    if "\\" in text or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError("origem com caracteres invalidos")
+    text = text.strip()
+    if not text:
+        raise ValueError("origem vazia")
+    if len(text) > 255:
+        raise ValueError("origem longa demais")
+    parts = urlsplit(text)
+    if parts.scheme.lower() not in ("http", "https"):
+        raise ValueError("origem deve usar http ou https")
+    if not parts.netloc or "@" in parts.netloc or " " in parts.netloc:
+        raise ValueError("origem sem host valido")
+    if parts.path not in ("", "/") or parts.query or parts.fragment:
+        raise ValueError("origem nao pode ter caminho, query ou fragmento")
+    if not parts.hostname:
+        raise ValueError("origem sem host valido")
+    return f"{parts.scheme.lower()}://{parts.netloc}"
 
 
 def _geometry(tape: int = DEFAULT_TAPE, length: float = DEFAULT_LENGTH) -> dict:
@@ -345,19 +373,41 @@ def label_filename(cable: dict, tape: int = DEFAULT_TAPE, length: float = DEFAUL
             f"{slug(end.get('device'), 'destino')}-{length:g}x{tape}mm.lbx")
 
 
+_NUMERIC = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_cell(value):
+    """Neutraliza formula de planilha sem mexer em numeros reais.
+
+    Células de texto que comecam com ``=``, ``+``, ``-``, ``@``, tab ou CR sao
+    prefixadas com apostrofo, como o Excel/LibreOffice esperam para tratar o
+    conteudo como texto. Valores numericos (inclusive negativos) passam intactos.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, bool) or isinstance(value, (int, float)):
+        return value
+    text = str(value)
+    probe = text.lstrip()
+    if probe and probe[0] in _FORMULA_PREFIXES and not _NUMERIC.fullmatch(probe):
+        return "'" + text
+    return text
+
+
 def csv_bytes(cables: list[dict], origin: str, tape: int = DEFAULT_TAPE,
               length: float = DEFAULT_LENGTH) -> bytes:
     tape, length = normalize(tape, length)
     out = io.StringIO()
     writer = csv.writer(out, lineterminator="\n")
-    writer.writerow([
+    writer.writerow([_csv_cell(header) for header in [
         "id", "label", "medium", "qr_url", "tape_mm", "length_mm",
         "source_device", "source_port",
         "destination_device", "destination_port",
         "label_text_5lines",
-    ])
+    ]])
     for cable in cables:
-        writer.writerow([
+        writer.writerow([_csv_cell(cell) for cell in [
             cable.get("id", ""),
             cable.get("label", ""),
             cable.get("medium", ""),
@@ -369,7 +419,7 @@ def csv_bytes(cables: list[dict], origin: str, tape: int = DEFAULT_TAPE,
             (cable.get("destination") or {}).get("device", ""),
             (cable.get("destination") or {}).get("port", ""),
             "\n".join(_lines(cable)),
-        ])
+        ]])
     # BOM para o Excel abrir os acentos corretamente; o P-touch Editor tambem lê.
     return out.getvalue().encode("utf-8-sig")
 
@@ -384,6 +434,26 @@ TEMPLATE_CABLE = {
 }
 
 
+def unique_label_names(cables: list[dict], tape: int = DEFAULT_TAPE,
+                       length: float = DEFAULT_LENGTH) -> list[str]:
+    """Nomes unicos dentro de ``etiquetas/`` para cabos com mesmo rotulo/destino."""
+    used: set[str] = set()
+    names: list[str] = []
+    for index, cable in enumerate(cables):
+        name = label_filename(cable, tape, length)
+        if name in used:
+            stem = name[:-4]
+            suffix = cable.get("id") or index + 1
+            name = f"{stem}-{suffix}.lbx"
+            attempt = 2
+            while name in used:
+                name = f"{stem}-{suffix}-{attempt}.lbx"
+                attempt += 1
+        used.add(name)
+        names.append(name)
+    return names
+
+
 def build_batch_zip(cables: list[dict], tape: int = DEFAULT_TAPE,
                     length: float = DEFAULT_LENGTH, origin: str = "") -> bytes:
     tape, length = normalize(tape, length)
@@ -392,9 +462,8 @@ def build_batch_zip(cables: list[dict], tape: int = DEFAULT_TAPE,
         archive.writestr("conexoes-ptouch.csv", csv_bytes(cables, origin, tape, length))
         archive.writestr(f"modelo-etiqueta-{length:g}x{tape}mm.lbx",
                          build_lbx(TEMPLATE_CABLE, tape, length, origin))
-        for cable in cables:
-            archive.writestr(f"etiquetas/{label_filename(cable, tape, length)}",
-                             build_lbx(cable, tape, length, origin))
+        for cable, name in zip(cables, unique_label_names(cables, tape, length)):
+            archive.writestr(f"etiquetas/{name}", build_lbx(cable, tape, length, origin))
         archive.writestr(
             "LEIA-ME.txt",
             "RackDoc - pacote P-touch\r\n"

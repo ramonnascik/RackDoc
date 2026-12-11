@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import {
   DEFAULT_LENGTH, DEFAULT_TAPE, LENGTH_PRESETS, MAX_LENGTH, MIN_LENGTH, TAPE_WIDTHS,
   buildLabelSVG, clampLength, downloadApiFile, downloadBlob, labelGeometry, lbxUrl,
-  printLabel, renderLabelPNG,
+  printLabel, renderLabelPNG, svgDataUrl,
 } from './label';
 
 // Modal de etiqueta: previa em tema claro, QR local e exportacoes em 300 DPI.
@@ -98,7 +98,9 @@ export default function LabelDialog({ cable, onClose }) {
           </label>
         </div>
 
-        <div className="label-preview" dangerouslySetInnerHTML={{ __html: svgMm }} />
+        <div className="label-preview">
+          <img src={svgDataUrl(svgMm)} alt={`Etiqueta do cabo ${cable.label || cable.id}`} />
+        </div>
 
         <p className="label-hint">
           Impressão em fita de {geo.tape} mm: margens nenhuma, escala 100%.
