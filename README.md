@@ -18,6 +18,7 @@ Sistema web para documentação e gerenciamento de infraestrutura de Datacenter,
 - Monitoramento ICMP/Ping
 - Exportação e importação em YAML em todas as abas e YAML geral em Configurações
 - Geração de QR Code para conexões públicas
+- Etiquetas de cabo com QR Code local (SVG, PNG 300 DPI, impressão e Brother P-touch `.lbx`)
 
 ---
 
@@ -321,6 +322,42 @@ sudo docker compose down
 # Iniciar novamente
 sudo docker compose up -d
 ```
+
+## Etiquetas de cabo (QR Code e P-touch)
+
+Cada conexão pode gerar uma etiqueta com QR Code apontando para a página pública
+`/connection/{token}`. O QR é gerado localmente no navegador (nada é enviado a
+serviços externos), em preto sobre branco, legível mesmo no tema escuro.
+
+- **Fita TZe:** 12, 18 ou 24 mm (padrão 24 mm).
+- **Comprimento:** 45 mm (padrão), 55 mm, 65 mm ou um valor livre entre 30 e 100 mm.
+- **Conteúdo:** QR à esquerda, divisória tracejada e as cinco linhas centralizadas
+  (equipamento/porta de origem, `<=>`, equipamento/porta de destino). Cada linha se
+  ajusta à largura disponível e só usa reticências no limite legível.
+- **Saídas:** impressão no tamanho físico exato (`@page`), SVG, PNG 300 DPI e `.lbx`
+  para o P-touch Editor.
+
+Rotuladora de referência: **Brother PT-E550W** com fita TZe. Os arquivos `.lbx` são
+gerados no backend (`backend/app/ptouch.py`) como ZIP com `label.xml` e `prop.xml`
+no esquema `2007/lbx`, com um objeto de QR Code (o P-touch Editor desenha o código)
+e o texto das cinco linhas. Se a sua rotuladora ou versão do P-touch Editor recusar
+o arquivo, salve um `.lbx` de exemplo no próprio P-touch e copie os atributos de
+`style:paper` (`printerID`, `printerName`, margens e `format`) para as constantes
+`PRINTER_ID`, `PRINTER_NAME` e `TAPES` desse módulo.
+
+Endpoints (autenticados):
+
+| Método | Caminho | Descrição |
+|---|---|---|
+| GET | `/api/connections/{id}/label.lbx` | `.lbx` da conexão (`width`, `length`, `origin`) |
+| GET | `/api/connections/labels/ptouch-batch.zip` | Lote com CSV, modelo e um `.lbx` por conexão (`ids`, `q`, `width`, `length`, `origin`) |
+
+O lote inclui `conexoes-ptouch.csv` (UTF-8 com BOM, para o banco de dados do
+P-touch Editor), `modelo-etiqueta-*.lbx`, `etiquetas/*.lbx` e um `LEIA-ME.txt`.
+A tela de lote também imprime todas as etiquetas listadas, com uma ou duas vias
+por cabo.
+
+---
 
 ## Segurança operacional
 
