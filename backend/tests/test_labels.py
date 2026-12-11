@@ -273,8 +273,8 @@ def _object_style(root, name: str):
 
 BARCODE = "{http://schemas.brother.info/ptouch/2007/lbx/barcode}"
 
-# Regua do P-touch: 0,8 / 0,6 / 0,4 pt nas fitas 24 / 18 / 12 mm.
-_CELL_FOR_TAPE = {24: "0.8pt", 18: "0.6pt", 12: "0.4pt"}
+# QR padrao de 9 mm: 0,8 pt cabe em 24 e 18 mm; 12 mm desce para 0,4 pt.
+_CELL_FOR_TAPE = {24: "0.8pt", 18: "0.8pt", 12: "0.4pt"}
 
 
 def _fold_gap_mm(length: float) -> float:
@@ -339,11 +339,13 @@ def test_ruler_font_is_5pt_on_24mm_tape():
     from app import ptouch
 
     geo = ptouch._geometry(24, 45)
+    assert geo["font_pt"] == 5.0
     assert geo["max_font_pt"] == 5.0
-    assert geo["min_font_pt"] == 3.6
-    assert ptouch._geometry(18, 50)["max_font_pt"] == 3.8
-    assert ptouch._geometry(12, 50)["max_font_pt"] == 2.8
-    # Nomes curtos cabem no teto de 5 pt. O host longo da regua encolhe sozinho.
+    assert geo["qr_mm"] == 9.0
+    # O tamanho pedido vale em qualquer fita. O teto antigo de 3,8 / 2,8 nao volta.
+    assert ptouch._geometry(18, 50, font=6.5)["font_pt"] == 6.5
+    assert ptouch._geometry(12, 50, font=6.5)["font_pt"] == 6.5
+    # Nomes curtos cabem nos 5 pt pedidos.
     cable = _sample_cable(
         source={"device": "fw01", "port": "ens192"},
         destination={"device": "sw05", "port": "eth0"},
@@ -351,7 +353,8 @@ def test_ruler_font_is_5pt_on_24mm_tape():
     root = ET.fromstring(ptouch.build_label_xml(cable, 24, 45, "https://rackdoc.local"))
     font = root.find(f".//{TEXT}fontExt")
     assert _pt_number(font.get("size")) == 5.0
-    assert ptouch._cell_pt(ptouch._geometry(24, 30)) == 0.6
+    # 30 mm: a caixa de 0,8 pt nao cabe a esquerda da dobra e desce para 0,4.
+    assert ptouch._cell_pt(ptouch._geometry(24, 30)) == 0.4
 
 
 def test_long_names_fit_without_ellipsis_and_keep_fold_gap():
@@ -373,4 +376,120 @@ def test_long_names_fit_without_ellipsis_and_keep_fold_gap():
     text_style = _object_style(root, "RackDoc texto")
     # 45 mm: meio em 22,5 mm e folga de 2,7 mm, texto em 25,2 mm.
     assert abs(_pt_number(text_style.get("x")) - 25.2 * (72 / 25.4)) <= 0.1
+
+
+def _csv_rows(payload: bytes) -> list[dict]:
+    archive = zipfile.ZipFile(io.BytesIO(payload))
+    text = archive.read("conexoes-ptouch.csv").decode("utf-8-sig")
+    return list(csv.DictReader(io.StringIO(text)))
+
+
+def test_font_65_and_qr_11_stay_on_a_safe_cell(client):
+    from app import ptouch
+
+    info = client.info
+    url = f"/api/connections/{info['connection_id']}/label.lbx"
+    response = client.get(url, params={
+        "width": 24, "length": 45, "font": 6.5, "qr": 11,
+        "origin": "https://rackdoc.local",
+    })
+    assert response.status_code == 200
+    root = ET.fromstring(_open_lbx(response.content).read("label.xml"))
+    qr_style = root.find(f".//{BARCODE}qrcodeStyle")
+    bar = root.find(f".//{BARCODE}barcodeStyle")
+    cell = qr_style.get("cellSize")
+    assert cell == bar.get("barWidth")
+    cell_pt = _pt_number(cell)
+    assert abs(cell_pt / 0.4 - round(cell_pt / 0.4)) < 1e-6
+    # 1,2 pt estoura a fita. 10 e 11 mm ficam no degrau de 0,8 pt (~9 mm).
+    assert cell == "0.8pt"
+    assert ptouch.brother_qr_mm(24, 45, 11) == 9
+    assert ptouch.brother_qr_mm(24, 45, 10) == 9
+    assert ptouch.brother_qr_mm(18, 45, 11) == 9
+    assert ptouch._cell_pt(ptouch._geometry(12, 45, qr=11)) == 0.4
+    # A porta longa do cabo de exemplo pode encolher a letra abaixo de 6,5.
+    assert _pt_number(root.find(f".//{TEXT}fontExt").get("size")) <= 6.5
+
+    short = _sample_cable(
+        source={"device": "fw01", "port": "ens192"},
+        destination={"device": "sw05", "port": "eth0"},
+    )
+    exact = ET.fromstring(ptouch.build_label_xml(
+        short, 24, 45, "https://rackdoc.local", font=6.5, qr=9))
+    assert _pt_number(exact.find(f".//{TEXT}fontExt").get("size")) == 6.5
+    assert exact.find(f".//{BARCODE}qrcodeStyle").get("cellSize") == "0.8pt"
+    # Fita de 12 mm nao reduz a letra pedida; so o QR desce de degrau.
+    narrow = ET.fromstring(ptouch.build_label_xml(
+        short, 12, 45, "https://rackdoc.local", font=6.5, qr=11))
+    assert _pt_number(narrow.find(f".//{TEXT}fontExt").get("size")) == 6.5
+    assert narrow.find(f".//{BARCODE}qrcodeStyle").get("cellSize") == "0.4pt"
+
+    qr = _object_style(root, "RackDoc QR")
+    divider = _object_style(root, "RackDoc divisoria")
+    center = _pt_number(divider.get("x")) + _pt_number(divider.get("width")) / 2
+    gap_pt = _fold_gap_mm(45) * (72 / 25.4)
+    qr_right = _pt_number(qr.get("x")) + _pt_number(qr.get("width"))
+    paper = root.find(f".//{STYLE}paper")
+    tape_pt = _pt_number(paper.get("width"))
+    tape_margin = _pt_number(paper.get("marginLeft"))
+    qr_top = _pt_number(qr.get("y"))
+    qr_bottom = qr_top + _pt_number(qr.get("height"))
+    assert qr_right <= center - gap_pt + 0.05
+    assert qr_top >= tape_margin - 0.05
+    assert qr_bottom <= tape_pt - tape_margin + 0.05
+
+
+def test_batch_zip_includes_only_requested_ids(client):
+    from app.models import Connection, DeviceInterface
+    from tests.conftest import TestingSession
+
+    db = TestingSession()
+    extra_id = None
+    try:
+        device_id = client.info["device_id"]
+        left = DeviceInterface(device_id=device_id, name="eth-lote-a", interface_type="ethernet")
+        right = DeviceInterface(device_id=device_id, name="eth-lote-b", interface_type="ethernet")
+        db.add_all([left, right])
+        db.flush()
+        extra = Connection(
+            source_interface_id=left.id,
+            destination_interface_id=right.id,
+            medium="copper",
+            label="SOMENTE-EXTRA",
+            public_token="99999999-9999-9999-9999-999999999999",
+        )
+        db.add(extra)
+        db.commit()
+        extra_id = extra.id
+        wanted = client.info["connection_id"]
+        one = client.get("/api/connections/labels/ptouch-batch.zip", params={
+            "ids": str(wanted), "width": 24, "length": 45, "font": 6.5, "qr": 9,
+            "origin": "https://rackdoc.local",
+        })
+        assert one.status_code == 200
+        rows = _csv_rows(one.content)
+        assert [row["id"] for row in rows] == [str(wanted)]
+        assert all(row["label"] != "SOMENTE-EXTRA" for row in rows)
+        label = zipfile.ZipFile(io.BytesIO(one.content))
+        sample = next(name for name in label.namelist() if name.startswith("etiquetas/"))
+        root = ET.fromstring(zipfile.ZipFile(io.BytesIO(label.read(sample))).read("label.xml"))
+        assert root.find(f".//{BARCODE}qrcodeStyle").get("cellSize") == "0.8pt"
+
+        both = client.get("/api/connections/labels/ptouch-batch.zip", params={
+            "ids": f"{wanted},{extra_id}", "origin": "https://rackdoc.local",
+        })
+        assert {row["id"] for row in _csv_rows(both.content)} == {str(wanted), str(extra_id)}
+    finally:
+        if extra_id is not None:
+            obj = db.get(Connection, extra_id)
+            if obj is not None:
+                db.delete(obj)
+                db.commit()
+            for name in ("eth-lote-a", "eth-lote-b"):
+                iface = db.query(DeviceInterface).filter_by(
+                    device_id=client.info["device_id"], name=name).one_or_none()
+                if iface is not None:
+                    db.delete(iface)
+            db.commit()
+        db.close()
 

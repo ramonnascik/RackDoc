@@ -1,8 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import {
-  DEFAULT_LENGTH, DEFAULT_TAPE, LENGTH_PRESETS, MAX_LENGTH, MIN_LENGTH, TAPE_WIDTHS,
-  buildLabelSVG, clampLength, downloadApiFile, downloadBlob, labelGeometry, lbxUrl,
-  printLabel, renderLabelPNG, svgDataUrl,
+  DEFAULT_FONT, DEFAULT_LENGTH, DEFAULT_QR, DEFAULT_TAPE, FONT_CHOICES, LENGTH_PRESETS,
+  MAX_LENGTH, MIN_LENGTH, QR_CHOICES, TAPE_WIDTHS,
+  buildLabelSVG, clampLength, downloadApiFile, downloadBlob, formatMeasure, labelFitNotes,
+  labelGeometry, layoutLines, lbxUrl, printLabel, renderLabelPNG, svgDataUrl,
 } from './label';
 
 // Modal de etiqueta: previa em tema claro, QR local e exportacoes em 300 DPI.
@@ -11,17 +12,25 @@ import {
 export default function LabelDialog({ cable, onClose }) {
   const [tape, setTape] = useState(DEFAULT_TAPE);
   const [length, setLength] = useState(DEFAULT_LENGTH);
+  const [font, setFont] = useState(DEFAULT_FONT);
+  const [qr, setQr] = useState(DEFAULT_QR);
   const [abbreviate, setAbbreviate] = useState(false);
   const [busy, setBusy] = useState(false);
-  const geo = labelGeometry(tape, length);
+  const geo = labelGeometry(tape, length, { font, qr });
   const payload = `${location.origin}/connection/${cable.public_token}`;
   const data = { source: cable.source, destination: cable.destination };
 
   const svgMm = useMemo(
-    () => buildLabelSVG(data, { tape, length, abbreviate, payload }),
-    [tape, length, abbreviate, payload, cable.source.device, cable.source.port,
+    () => buildLabelSVG(data, { tape, length, abbreviate, payload, font, qr }),
+    [tape, length, font, qr, abbreviate, payload, cable.source.device, cable.source.port,
       cable.destination.device, cable.destination.port],
   );
+  const usedPt = useMemo(
+    () => layoutLines(data, geo, { abbreviate }).pt,
+    [tape, length, font, qr, abbreviate, cable.source.device, cable.source.port,
+      cable.destination.device, cable.destination.port],
+  );
+  const fitNotes = labelFitNotes(geo, usedPt).join(' ');
 
   function toast(message) {
     window.dispatchEvent(new CustomEvent('rackdoc-toast', { detail: { text: message, type: 'error' } }));
@@ -30,7 +39,7 @@ export default function LabelDialog({ cable, onClose }) {
   async function downloadPng() {
     setBusy(true);
     try {
-      const svgPx = buildLabelSVG(data, { tape, length, abbreviate, payload, unit: 'px' });
+      const svgPx = buildLabelSVG(data, { tape, length, abbreviate, payload, unit: 'px', font, qr });
       downloadBlob(await renderLabelPNG(svgPx, geo),
         `cabo-${cable.id}-${geo.length}x${geo.tape}mm-300dpi.png`);
     } catch (error) {
@@ -48,7 +57,7 @@ export default function LabelDialog({ cable, onClose }) {
   async function downloadLbx() {
     setBusy(true);
     try {
-      await downloadApiFile(lbxUrl(cable, tape, length),
+      await downloadApiFile(lbxUrl(cable, tape, length, font, qr),
         `cabo-${cable.id}-${geo.length}x${geo.tape}mm.lbx`);
     } catch (error) {
       toast(error.message);
@@ -92,6 +101,18 @@ export default function LabelDialog({ cable, onClose }) {
                    onChange={(event) => setLength(event.target.value)}
                    onBlur={() => setLength(clampLength(length))} />
           </label>
+          <label>
+            Letra
+            <select value={font} onChange={(event) => setFont(Number(event.target.value))}>
+              {FONT_CHOICES.map((value) => <option value={value} key={value}>{formatMeasure(value)} pt</option>)}
+            </select>
+          </label>
+          <label>
+            QR
+            <select value={qr} onChange={(event) => setQr(Number(event.target.value))}>
+              {QR_CHOICES.map((value) => <option value={value} key={value}>{value} mm</option>)}
+            </select>
+          </label>
           <label className="label-check">
             <input type="checkbox" checked={abbreviate} onChange={(event) => setAbbreviate(event.target.checked)} />
             Abreviar interfaces
@@ -105,6 +126,7 @@ export default function LabelDialog({ cable, onClose }) {
         <p className="label-hint">
           Impressão em fita de {geo.tape} mm: margens nenhuma, escala 100%.
           PNG em 300 DPI ({geo.pxW} × {geo.pxH} px), {geo.length} × {geo.tape} mm.
+          {fitNotes ? ` ${fitNotes}` : ''}
         </p>
 
         <div className="actions label-actions">

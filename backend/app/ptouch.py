@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 import re
 import unicodedata
 import zipfile
@@ -42,6 +43,11 @@ MIN_LENGTH_MM = 30.0
 MAX_LENGTH_MM = 100.0
 DEFAULT_TAPE = 24
 DEFAULT_LENGTH = 45.0
+DEFAULT_FONT = 5.0
+DEFAULT_QR = 9.0
+FONT_CHOICES = (5.0, 6.0, 6.5)
+QR_CHOICES = (9.0, 10.0, 11.0)
+MIN_FONT_PT = 2.0
 
 # Fita TZe: largura da fita, margem lateral e codigo do formato no P-touch.
 TAPES = {
@@ -93,6 +99,27 @@ def normalize(tape, length) -> tuple[int, float]:
     return width, round(size, 2)
 
 
+def _snap_choice(value, choices: tuple[float, ...], default: float) -> float:
+    try:
+        size = float(value)
+    except (TypeError, ValueError):
+        return default
+    for choice in choices:
+        if abs(size - choice) < 0.05:
+            return choice
+    return default
+
+
+def normalize_font(value) -> float:
+    """Aceita so 5, 6 ou 6,5 pt. Qualquer outro valor volta ao padrao de 5."""
+    return _snap_choice(value, FONT_CHOICES, DEFAULT_FONT)
+
+
+def normalize_qr(value) -> float:
+    """Aceita so 9, 10 ou 11 mm. Qualquer outro valor volta ao padrao de 9."""
+    return _snap_choice(value, QR_CHOICES, DEFAULT_QR)
+
+
 def clean_origin(value: str) -> str:
     """Valida a origem usada no QR: somente http/https, sem caminho ou query.
 
@@ -120,8 +147,11 @@ def clean_origin(value: str) -> str:
     return f"{parts.scheme.lower()}://{parts.netloc}"
 
 
-def _geometry(tape: int = DEFAULT_TAPE, length: float = DEFAULT_LENGTH) -> dict:
+def _geometry(tape: int = DEFAULT_TAPE, length: float = DEFAULT_LENGTH,
+              font: float = DEFAULT_FONT, qr: float = DEFAULT_QR) -> dict:
     tape, length = normalize(tape, length)
+    font_pt = normalize_font(font)
+    qr_mm = normalize_qr(qr)
     tape_cfg = TAPES[tape]
     tape_pt = tape_cfg["width_pt"]
     length_pt = length * MM_TO_PT
@@ -135,15 +165,6 @@ def _geometry(tape: int = DEFAULT_TAPE, length: float = DEFAULT_LENGTH) -> dict:
     fold_gap_pt = fold_gap_mm * MM_TO_PT
     text_left_pt = divider_pt + fold_gap_pt
     text_right_pt = length_pt - margin_mm * MM_TO_PT
-    if tape >= 24:
-        max_pt = 5.0
-        min_pt = 3.6
-    elif tape >= 18:
-        max_pt = 3.8
-        min_pt = 3.0
-    else:
-        max_pt = 2.8
-        min_pt = 2.2
     return {
         "tape": tape,
         "length": length,
@@ -161,26 +182,30 @@ def _geometry(tape: int = DEFAULT_TAPE, length: float = DEFAULT_LENGTH) -> dict:
         "divider_pt": divider_pt,
         "text_left_pt": text_left_pt,
         "text_width_pt": text_right_pt - text_left_pt,
-        "max_font_pt": max_pt,
-        "min_font_pt": min_pt,
+        # font_pt e o tamanho pedido (5 / 6 / 6,5), nao o teto antigo por fita.
+        "font_pt": font_pt,
+        "qr_mm": qr_mm,
+        "max_font_pt": font_pt,
+        "min_font_pt": MIN_FONT_PT,
     }
 
 
 def _uniform_font_pt(geo: dict, lines: list[str]) -> float:
-    """Mesma regra do frontend: uma fonte para as 5 linhas.
+    """Uma fonte para as 5 linhas, partindo do tamanho pedido.
 
-    Limitada pela altura util da fita e pela linha mais larga (estimativa de
-    0,5 em por caractere em Helvetica bold; o P-touch ainda aplica shrink).
-    A largura util usa 92% da metade direita para manter o respiro da regua.
+    So encolhe se alguma linha nao cabe em 92% da metade direita. A fita de
+    12 ou 18 mm nao reduz mais o teto: era isso que deixava o texto miudo.
     """
-    pitch_mm = (geo["tape"] - geo["margin_mm"] * 2) / max(1, len(lines))
-    height_pt = (pitch_mm / 1.15) * (72 / 25.4)
     width_mm = (geo["text_width_pt"] / MM_TO_PT) * 0.92
-    pt = min(geo["max_font_pt"], height_pt)
+    pt = float(geo["font_pt"])
     for line in lines:
         if line:
-            pt = min(pt, width_mm / (len(line) * 0.5 * 0.3528))
-    return max(geo["min_font_pt"], round(pt, 1))
+            fit = width_mm / (len(line) * 0.5 * 0.3528)
+            if fit < pt:
+                pt = fit
+    if pt + 1e-9 >= float(geo["font_pt"]):
+        return float(geo["font_pt"])
+    return max(float(geo["min_font_pt"]), math.floor(pt * 10 + 1e-9) / 10)
 
 
 def _lines(cable: dict) -> list[str]:
@@ -262,27 +287,43 @@ def _text_object(geo: dict, lines: list[str]) -> str:
     )
 
 
-# Degraus de modulo na PT-E550W (180 dpi = 0,4 pt por ponto). O Editor nao
-# obedece width/height: quantiza cellSize e desenha (modulos + margem branca)
-# a partir dele. Na regua, 0,8 pt da ~9 mm de quadrado escuro na fita de 24 mm;
-# 0,6 pt e 0,4 pt seguem a proporcao 24:18:12. A caixa posicionada inclui a
-# margem branca que o Editor coloca em volta (~41 celulas).
-_CELL_STEPS = (0.8, 0.6, 0.4)
+# Degraus de modulo na PT-E550W (180 dpi = 0,4 pt por ponto). O Editor ignora
+# a caixa e arredonda cellSize para cima nesses degraus. 0,8 pt desenha o
+# quadrado escuro de ~33 modulos em ~9 mm. 1,2 pt estourou a fita de 18 mm.
+# A caixa posicionada inclui a margem branca (~41 celulas). So entra um degrau
+# cujo quadrado escuro nao passa do pedido (com folga de 0,35 mm, para 0,8 pt
+# contar como 9 mm) e cuja caixa cabe na fita e a esquerda da dobra.
+_CELL_STEP = 0.4
 _QR_BOX_CELLS = 41
+_QR_DARK_CELLS = 33
+_QR_DARK_SLACK_MM = 0.35
+
+
+def _dark_mm(cell: float) -> float:
+    return _QR_DARK_CELLS * cell / MM_TO_PT
 
 
 def _cell_pt(geo: dict) -> float:
-    if geo["tape"] >= 24:
-        cell = 0.8
-    elif geo["tape"] >= 18:
-        cell = 0.6
-    else:
-        cell = 0.4
-    if _QR_BOX_CELLS * cell > geo["half_inner_pt"] * 0.85:
-        index = _CELL_STEPS.index(cell)
-        if index + 1 < len(_CELL_STEPS):
-            cell = _CELL_STEPS[index + 1]
-    return cell
+    left_start = max(TAPE_MARGIN_PT, geo["margin_mm"] * MM_TO_PT)
+    left_end = geo["divider_pt"] - geo["fold_gap_pt"]
+    limit = min(geo["background_height_pt"], max(0.0, left_end - left_start))
+    requested = geo["qr_mm"]
+    best = _CELL_STEP
+    cell = _CELL_STEP
+    while cell <= 2.0 + 1e-9:
+        box = _QR_BOX_CELLS * cell
+        if box <= limit + 0.05 and _dark_mm(cell) <= requested + _QR_DARK_SLACK_MM:
+            best = round(cell, 1)
+            cell = round(cell + _CELL_STEP, 1)
+        else:
+            break
+    return best
+
+
+def brother_qr_mm(tape: int = DEFAULT_TAPE, length: float = DEFAULT_LENGTH,
+                  qr: float = DEFAULT_QR) -> int:
+    """Milimetros do quadrado escuro que o P-touch Editor desenha de fato."""
+    return round(_dark_mm(_cell_pt(_geometry(tape, length, qr=qr))))
 
 
 def _qr_box(geo: dict) -> dict:
@@ -337,8 +378,9 @@ def _divider_object(geo: dict) -> str:
 
 
 def build_label_xml(cable: dict, tape: int = DEFAULT_TAPE, length: float = DEFAULT_LENGTH,
-                    origin: str = "") -> str:
-    geo = _geometry(tape, length)
+                    origin: str = "", font: float = DEFAULT_FONT,
+                    qr: float = DEFAULT_QR) -> str:
+    geo = _geometry(tape, length, font, qr)
     header = (
         '<?xml version="1.0" encoding="UTF-8"?>'
         '<pt:document'
@@ -395,10 +437,10 @@ def build_prop_xml(cable: dict) -> str:
 
 
 def build_lbx(cable: dict, tape: int = DEFAULT_TAPE, length: float = DEFAULT_LENGTH,
-              origin: str = "") -> bytes:
+              origin: str = "", font: float = DEFAULT_FONT, qr: float = DEFAULT_QR) -> bytes:
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("label.xml", build_label_xml(cable, tape, length, origin))
+        archive.writestr("label.xml", build_label_xml(cable, tape, length, origin, font, qr))
         archive.writestr("prop.xml", build_prop_xml(cable))
     return buffer.getvalue()
 
@@ -499,15 +541,16 @@ def unique_label_names(cables: list[dict], tape: int = DEFAULT_TAPE,
 
 
 def build_batch_zip(cables: list[dict], tape: int = DEFAULT_TAPE,
-                    length: float = DEFAULT_LENGTH, origin: str = "") -> bytes:
+                    length: float = DEFAULT_LENGTH, origin: str = "",
+                    font: float = DEFAULT_FONT, qr: float = DEFAULT_QR) -> bytes:
     tape, length = normalize(tape, length)
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("conexoes-ptouch.csv", csv_bytes(cables, origin, tape, length))
         archive.writestr(f"modelo-etiqueta-{length:g}x{tape}mm.lbx",
-                         build_lbx(TEMPLATE_CABLE, tape, length, origin))
+                         build_lbx(TEMPLATE_CABLE, tape, length, origin, font, qr))
         for cable, name in zip(cables, unique_label_names(cables, tape, length)):
-            archive.writestr(f"etiquetas/{name}", build_lbx(cable, tape, length, origin))
+            archive.writestr(f"etiquetas/{name}", build_lbx(cable, tape, length, origin, font, qr))
         archive.writestr(
             "LEIA-ME.txt",
             "RackDoc - pacote P-touch\r\n"

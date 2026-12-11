@@ -230,19 +230,21 @@ def _cable_for_label(db:Session,obj:Connection)->dict:
 
 @router.get('/connections/{oid}/label.lbx')
 def connection_label_lbx(oid:int,request:Request,width:float=24,length:float|None=None,size:str='',origin:str='',
+                         font:float=5,qr:float=9,
                          db:Session=Depends(get_db),user=Depends(get_current_user)):
     obj=db.get(Connection,oid)
     if not obj: raise HTTPException(404,'Conexão não encontrada')
     cable=_cable_for_label(db,obj)
     tape,length_mm=ptouch.normalize(width,length if length is not None else (size or 45))
-    data=ptouch.build_lbx(cable,tape,length_mm,_label_origin(request,origin))
+    data=ptouch.build_lbx(cable,tape,length_mm,_label_origin(request,origin),font,qr)
     filename=ptouch.label_filename(cable,tape,length_mm)
     return Response(data,media_type='application/octet-stream',
                     headers={'Content-Disposition':f'attachment; filename="{filename}"'})
 
 @router.get('/connections/labels/ptouch-batch.zip')
 def connection_labels_ptouch_batch(request:Request,ids:str='',q:str='',width:float=24,length:float|None=None,
-                                   size:str='',origin:str='',db:Session=Depends(get_db),user=Depends(get_current_user)):
+                                   size:str='',origin:str='',font:float=5,qr:float=9,
+                                   db:Session=Depends(get_db),user=Depends(get_current_user)):
     tape,length_mm=ptouch.normalize(width,length if length is not None else (size or 45))
     query=db.query(Connection)
     wanted={int(x) for x in ids.split(',') if x.strip().isdigit()}
@@ -256,7 +258,7 @@ def connection_labels_ptouch_batch(request:Request,ids:str='',q:str='',width:flo
     if not cables: raise HTTPException(404,'Nenhuma conexão encontrada para as etiquetas')
     if len(cables)>MAX_BATCH_CONNECTIONS:
         raise HTTPException(400,f'O lote aceita no máximo {MAX_BATCH_CONNECTIONS} conexões por requisição; refine a busca ou selecione menos cabos')
-    data=ptouch.build_batch_zip(cables,tape,length_mm,_label_origin(request,origin))
+    data=ptouch.build_batch_zip(cables,tape,length_mm,_label_origin(request,origin),font,qr)
     return Response(data,media_type='application/zip',
                     headers={'Content-Disposition':f'attachment; filename="rackdoc-ptouch-lote-{length_mm:g}x{tape}mm.zip"'})
 

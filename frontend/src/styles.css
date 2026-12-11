@@ -67,6 +67,7 @@
 .label-preview img{display:block;width:100%;max-width:460px;height:auto}
 .label-hint{margin:12px 0 0;font-size:11px;color:var(--mut)}
 .label-actions{flex-wrap:wrap;margin-top:16px}
+.label-picks{list-style:none;margin:0 0 12px;padding:0;max-height:180px;overflow:auto}
 .path-place{display:block;margin-top:4px;color:#8ea0b8!important;font-size:11px!important;letter-spacing:0}
 
 /* Lote de etiquetas */

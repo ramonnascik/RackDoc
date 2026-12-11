@@ -4,12 +4,22 @@ import QRCode from 'qrcode';
 
 export const TAPE_WIDTHS = [12, 18, 24];
 export const LENGTH_PRESETS = [45, 50, 55, 65];
+export const FONT_CHOICES = [5, 6, 6.5];
+export const QR_CHOICES = [9, 10, 11];
 export const DEFAULT_TAPE = 24;
 export const DEFAULT_LENGTH = 45;
+export const DEFAULT_FONT = 5;
+export const DEFAULT_QR = 9;
 export const MIN_LENGTH = 30;
 export const MAX_LENGTH = 100;
 
 const PT_TO_MM = 25.4 / 72;
+const PT_PER_MM = 72 / 25.4;
+// Altura imprimivel da fita, em pontos Brother (width_pt - 2 * margin_pt).
+const TAPE_PRINTABLE_PT = { 12: 28, 18: 44.8, 24: 51.2 };
+const QR_BOX_CELLS = 41;
+const QR_DARK_CELLS = 33;
+const QR_DARK_SLACK_MM = 0.35;
 
 // Prefixos longos primeiro: TenGigabitEthernet nao pode casar como GigabitEthernet.
 export const INTERFACE_ABBREVIATIONS = [
@@ -41,30 +51,87 @@ export function normalizeTape(value) {
   return TAPE_WIDTHS.includes(number) ? number : DEFAULT_TAPE;
 }
 
-// Geometria unica para tela, SVG, PNG 300 DPI, print CSS e .lbx.
-// `tape` e a largura da fita TZe (altura da etiqueta); `length` e o corte.
-// A etiqueta dobra no meio: a divisoria fica em 50% e cada metade reserva uma
-// folga (foldGap) para o texto e o QR nao encostarem na dobra.
-// O quadrado escuro do QR segue a regua do P-touch: 9 mm na fita de 24 mm,
-// e a mesma proporcao (6,75 mm / 4,5 mm) nas fitas de 18 e 12 mm.
-export function labelGeometry(tapeMm = DEFAULT_TAPE, lengthMm = DEFAULT_LENGTH) {
+function snapChoice(value, choices, fallback) {
+  const number = Number(value);
+  const match = choices.find((choice) => Math.abs(choice - number) < 0.05);
+  return match ?? fallback;
+}
+
+export function normalizeFont(value) {
+  return snapChoice(value, FONT_CHOICES, DEFAULT_FONT);
+}
+
+export function normalizeQr(value) {
+  return snapChoice(value, QR_CHOICES, DEFAULT_QR);
+}
+
+function printableMm(tape) {
+  return TAPE_PRINTABLE_PT[tape] / PT_PER_MM;
+}
+
+function leftWidthPt(length) {
+  const foldGap = Math.max(2.4, Math.min(3.5, Number((length * 0.06).toFixed(2))));
+  const leftStart = Math.max(5.6, 2 * PT_PER_MM);
+  const leftEnd = (length * PT_PER_MM) / 2 - foldGap * PT_PER_MM;
+  return Math.max(0, leftEnd - leftStart);
+}
+
+// Maior degrau de 0,4 pt cujo QR do P-touch (modulos + margem branca) cabe
+// na fita e a esquerda da dobra, sem passar do tamanho pedido.
+export function lbxCellPt(tapeMm, lengthMm, qrMm = DEFAULT_QR) {
   const tape = normalizeTape(tapeMm);
   const length = clampLength(lengthMm);
+  const requested = normalizeQr(qrMm);
+  const limit = Math.min(TAPE_PRINTABLE_PT[tape], leftWidthPt(length));
+  let best = 0.4;
+  let cell = 0.4;
+  while (cell <= 2.01) {
+    const box = QR_BOX_CELLS * cell;
+    const dark = (QR_DARK_CELLS * cell) / PT_PER_MM;
+    if (box <= limit + 0.05 && dark <= requested + QR_DARK_SLACK_MM) {
+      best = cell;
+      cell = Math.round((cell + 0.4) * 10) / 10;
+    } else {
+      break;
+    }
+  }
+  return best;
+}
+
+export function brotherQrMm(tapeMm, lengthMm, qrMm = DEFAULT_QR) {
+  return Math.round((QR_DARK_CELLS * lbxCellPt(tapeMm, lengthMm, qrMm)) / PT_PER_MM);
+}
+
+export function formatMeasure(value) {
+  const rounded = Math.round(Number(value) * 10) / 10;
+  const text = Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+  return text.replace('.', ',');
+}
+
+// Geometria unica para tela, SVG, PNG 300 DPI e impressao.
+// `tape` e a largura da fita TZe; `length` e o corte. A divisoria fica em 50%.
+// A letra e o QR partem do que a pessoa escolheu. So encolhem se nao cabem
+// na metade direita (texto) ou na metade esquerda / altura imprimivel (QR).
+export function labelGeometry(tapeMm = DEFAULT_TAPE, lengthMm = DEFAULT_LENGTH, options = {}) {
+  const tape = normalizeTape(tapeMm);
+  const length = clampLength(lengthMm);
+  const fontPt = normalizeFont(options.font ?? DEFAULT_FONT);
+  const qrRequested = normalizeQr(options.qr ?? DEFAULT_QR);
   const margin = 2.0;
   const divider = length / 2;
   const foldGap = Math.max(2.4, Math.min(3.5, Number((length * 0.06).toFixed(2))));
   const halfInner = Math.max(4, divider - margin - foldGap);
-  const qr = Math.min(9 * (tape / 24), halfInner * 0.75);
+  const availableW = Math.max(0, divider - foldGap - margin);
+  const qr = Math.min(qrRequested, availableW, printableMm(tape));
   const qrCenterX = (margin + (divider - foldGap)) / 2;
   const textLeft = divider + foldGap;
   const textRight = length - margin;
-  const maxPt = tape >= 24 ? 5 : tape >= 18 ? 3.8 : 2.8;
-  const minPt = tape >= 24 ? 3.6 : tape >= 18 ? 3.0 : 2.2;
   return {
-    tape, length, margin, divider, foldGap, halfInner, qr,
+    tape, length, margin, divider, foldGap, halfInner,
+    qrRequested, qr,
     qrX: qrCenterX - qr / 2, qrY: (tape - qr) / 2,
     textLeft, textRight, textWidth: textRight - textLeft,
-    maxPt, minPt,
+    fontPt, maxPt: fontPt, minPt: 2,
     pxW: Math.round((length / 25.4) * 300),
     pxH: Math.round((tape / 25.4) * 300),
   };
@@ -102,22 +169,22 @@ export function fitLine(text, availMm, { minPt = 3.6, maxPt = 5 } = {}) {
   return { text: cut === text ? text : cut + '…', pt: minPt };
 }
 
-// Uma unica fonte para as 5 linhas (como na referencia da Brother): o maior
-// tamanho em que todas cabem na largura, limitado pela altura util da fita.
-// As linhas sao distribuídas na altura toda, entao a etiqueta nao fica com
-// texto miudo sobrando espaco.
+// Uma unica fonte para as 5 linhas, partindo do tamanho pedido. So encolhe
+// se alguma linha passa de 92% da metade direita. A fita estreita nao impõe
+// mais o teto antigo de 3,8 / 2,8 pt.
 export function layoutLines(cable, geo, options = {}) {
   const lines = labelLines(cable, options);
   const pitchMm = (geo.tape - geo.margin * 2) / lines.length;
-  const heightPt = (pitchMm / 1.15) * (72 / 25.4);
   const limit = geo.textWidth * 0.92;
-  let pt = Math.min(geo.maxPt, heightPt);
+  let pt = geo.fontPt;
   for (const line of lines) {
     let fit = pt;
-    while (fit > geo.minPt && measure(line, fit) > limit) fit -= 0.1;
+    while (fit > geo.minPt && measure(line, fit) > limit) {
+      fit = Math.round((fit - 0.1) * 10) / 10;
+    }
     pt = Math.min(pt, fit);
   }
-  pt = Math.max(geo.minPt, Number(pt.toFixed(1)));
+  pt = Math.max(geo.minPt, Math.round(pt * 10) / 10);
   return {
     pt,
     pitchMm,
@@ -156,9 +223,9 @@ function qrGroup(payload, geo) {
 
 export function buildLabelSVG(cable, {
   tape = DEFAULT_TAPE, length = DEFAULT_LENGTH, abbreviate = false,
-  payload = '', unit = 'mm',
+  payload = '', unit = 'mm', font = DEFAULT_FONT, qr = DEFAULT_QR,
 } = {}) {
-  const geo = labelGeometry(tape, length);
+  const geo = labelGeometry(tape, length, { font, qr });
   const layout = layoutLines(cable, geo, { abbreviate });
   const fontMm = layout.pt * PT_TO_MM;
 
@@ -236,27 +303,48 @@ export async function downloadApiFile(url, filename) {
   downloadBlob(await response.blob(), filename);
 }
 
-function labelQuery(tape, length) {
+function labelQuery(tape, length, font, qr) {
   return `width=${normalizeTape(tape)}&length=${clampLength(length)}`
+    + `&font=${normalizeFont(font)}&qr=${normalizeQr(qr)}`
     + `&origin=${encodeURIComponent(location.origin)}`;
 }
 
 // URL do .lbx individual. O backend devolve o ZIP Brother com label.xml/prop.xml.
-export function lbxUrl(cable, tape, length) {
-  return `/api/connections/${cable.id}/label.lbx?${labelQuery(tape, length)}`;
+export function lbxUrl(cable, tape, length, font = DEFAULT_FONT, qr = DEFAULT_QR) {
+  return `/api/connections/${cable.id}/label.lbx?${labelQuery(tape, length, font, qr)}`;
 }
 
-export function lbxBatchUrl(ids, tape, length) {
-  return `/api/connections/labels/ptouch-batch.zip?ids=${ids.join(',')}&${labelQuery(tape, length)}`;
+export function lbxBatchUrl(ids, tape, length, font = DEFAULT_FONT, qr = DEFAULT_QR) {
+  return `/api/connections/labels/ptouch-batch.zip?ids=${ids.join(',')}&${labelQuery(tape, length, font, qr)}`;
 }
 
+export function labelFitNotes(geo, usedPt) {
+  const notes = [];
+  if (Number(usedPt) + 0.05 < geo.fontPt) {
+    notes.push(`letra usada: ${formatMeasure(usedPt)} pt`);
+  }
+  const brother = brotherQrMm(geo.tape, geo.length, geo.qrRequested);
+  const screen = geo.qr;
+  if (Math.abs(brother - screen) >= 0.45) {
+    notes.push(`na tela ${formatMeasure(screen)} mm; no .lbx a Brother fica em ${formatMeasure(brother)} mm`);
+  } else if (Math.abs(screen - geo.qrRequested) >= 0.05) {
+    notes.push(`QR usado: ${formatMeasure(screen)} mm`);
+  }
+  return notes;
+}
+
+// A PT-E550W usa a largura da fita como largura da pagina e o comprimento
+// como avanco. O SVG continua deitado (QR a esquerda). O bloco .turn gira
+// 90 graus para o comprimento descer pela pagina: QR na metade de cima,
+// texto na metade de baixo, sem faixa em branco.
 export function printDocument(svgs, geo) {
-  const pages = svgs.map((svg) => `<div class="page">${svg}</div>`).join('');
+  const pages = svgs.map((svg) => `<div class="page"><div class="turn">${svg}</div></div>`).join('');
   return `<!doctype html><html><head><meta charset="utf-8"><style>
-    @page{size:${geo.length}mm ${geo.tape}mm;margin:0}
+    @page{size:${geo.tape}mm ${geo.length}mm;margin:0}
     html,body{margin:0;padding:0;background:#fff}
-    .page{width:${geo.length}mm;height:${geo.tape}mm;break-after:page;overflow:hidden}
+    .page{width:${geo.tape}mm;height:${geo.length}mm;break-after:page;overflow:hidden}
     .page:last-child{break-after:auto}
+    .turn{width:${geo.length}mm;height:${geo.tape}mm;transform-origin:top left;transform:rotate(90deg) translateY(-${geo.tape}mm)}
     svg{display:block;width:${geo.length}mm;height:${geo.tape}mm}
   </style></head><body>${pages}</body></html>`;
 }
