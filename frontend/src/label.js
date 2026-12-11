@@ -1,6 +1,12 @@
 // Etiqueta de cabo do RackDoc: geometria em milimetros, QR vetorial e ajuste de texto.
 // Sem dependencia de servico externo: o QR vem do pacote `qrcode` (matriz de modulos).
 import QRCode from 'qrcode';
+import {
+  PT_TO_MM, TEXT_MIN_FOLD_MM, TEXT_SAFETY_MM,
+  fitFontPt, fontCapPt, textWidthMm,
+} from './labelMetrics.js';
+
+export { PT_TO_MM, TEXT_MIN_FOLD_MM, TEXT_SAFETY_MM, fitFontPt, fontCapPt, textWidthMm };
 
 export const TAPE_WIDTHS = [12, 18, 24];
 export const LENGTH_PRESETS = [45, 50, 55, 65];
@@ -13,7 +19,6 @@ export const DEFAULT_QR = 9;
 export const MIN_LENGTH = 30;
 export const MAX_LENGTH = 100;
 
-const PT_TO_MM = 25.4 / 72;
 const PT_PER_MM = 72 / 25.4;
 // Altura imprimivel da fita, em pontos Brother (width_pt - 2 * margin_pt).
 const TAPE_PRINTABLE_PT = { 12: 28, 18: 44.8, 24: 51.2 };
@@ -124,7 +129,9 @@ export function labelGeometry(tapeMm = DEFAULT_TAPE, lengthMm = DEFAULT_LENGTH, 
   const availableW = Math.max(0, divider - foldGap - margin);
   const qr = Math.min(qrRequested, availableW, printableMm(tape));
   const qrCenterX = (margin + (divider - foldGap)) / 2;
-  const textLeft = divider + foldGap;
+  // Texto com folga minima de 2,2 mm da dobra e 2,0 mm da borda direita:
+  // e a largura inteira disponivel, sem a folga de 0,8 mm que colava na linha.
+  const textLeft = divider + TEXT_MIN_FOLD_MM;
   const textRight = length - margin;
   return {
     tape, length, margin, divider, foldGap, halfInner,
@@ -132,6 +139,7 @@ export function labelGeometry(tapeMm = DEFAULT_TAPE, lengthMm = DEFAULT_LENGTH, 
     qrX: qrCenterX - qr / 2, qrY: (tape - qr) / 2,
     textLeft, textRight, textWidth: textRight - textLeft,
     fontPt, maxPt: fontPt, minPt: 2,
+    heightCapPt: fontCapPt(tape, margin),
     pxW: Math.round((length / 25.4) * 300),
     pxH: Math.round((tape / 25.4) * 300),
   };
@@ -150,17 +158,15 @@ export function labelLines(cable, { abbreviate = false } = {}) {
   ];
 }
 
-let measureCtx = null;
+// Largura do texto pela tabela unica da Arial/Helsinki Bold. A tela, o PNG,
+// a impressao e o .lbx usam exatamente esta conta, em passos de 0,1 pt.
 function measure(text, pt) {
-  if (typeof document === 'undefined') return text.length * pt * 0.55 * PT_TO_MM;
-  measureCtx = measureCtx || document.createElement('canvas').getContext('2d');
-  measureCtx.font = `700 ${pt}pt Arial, Helvetica, sans-serif`;
-  return measureCtx.measureText(text).width * (25.4 / 96);
+  return textWidthMm(text, pt);
 }
 
 // Reduz so a linha que nao cabe, ate o piso legivel; depois aplica reticencias.
 export function fitLine(text, availMm, { minPt = 3.6, maxPt = 5 } = {}) {
-  const limit = availMm * 0.92;
+  const limit = Math.max(0, availMm - TEXT_SAFETY_MM);
   for (let pt = maxPt; pt >= minPt; pt -= 0.1) {
     if (measure(text, pt) <= limit) return { text, pt: Number(pt.toFixed(1)) };
   }
@@ -169,24 +175,18 @@ export function fitLine(text, availMm, { minPt = 3.6, maxPt = 5 } = {}) {
   return { text: cut === text ? text : cut + '…', pt: minPt };
 }
 
-// Uma unica fonte para as 5 linhas, partindo do tamanho pedido. So encolhe
-// se alguma linha passa de 92% da metade direita. A fita estreita nao impõe
-// mais o teto antigo de 3,8 / 2,8 pt.
+// Uma unica fonte para as 5 linhas, partindo do tamanho pedido. A altura da
+// fita limita o ponto de partida (5 linhas dentro da area imprimivel) e a
+// largura encolhe em passos de 0,1 pt so o necessario. O mesmo numero vai para
+// a dica, o SVG, o PNG, a impressao e o label.xml da Brother.
 export function layoutLines(cable, geo, options = {}) {
   const lines = labelLines(cable, options);
-  const pitchMm = (geo.tape - geo.margin * 2) / lines.length;
-  const limit = geo.textWidth * 0.92;
-  let pt = geo.fontPt;
-  for (const line of lines) {
-    let fit = pt;
-    while (fit > geo.minPt && measure(line, fit) > limit) {
-      fit = Math.round((fit - 0.1) * 10) / 10;
-    }
-    pt = Math.min(pt, fit);
-  }
-  pt = Math.max(geo.minPt, Math.round(pt * 10) / 10);
+  const pitchMm = (geo.tape - geo.margin * 2) / Math.max(1, lines.length);
+  const capPt = geo.heightCapPt ?? fontCapPt(geo.tape, geo.margin, lines.length);
+  const pt = fitFontPt(lines, geo.textWidth, geo.fontPt, geo.minPt, capPt);
+  const limit = Math.max(0, geo.textWidth - TEXT_SAFETY_MM);
   return {
-    pt,
+    pt: Math.round(pt * 10) / 10,
     pitchMm,
     lines: lines.map((line) => {
       if (measure(line, pt) <= limit) return line;

@@ -38,6 +38,7 @@ from urllib.parse import urlsplit
 from xml.sax.saxutils import escape, quoteattr
 
 MM_TO_PT = 72.0 / 25.4
+PT_TO_MM = 25.4 / 72
 TAPE_MARGIN_PT = 5.6
 MIN_LENGTH_MM = 30.0
 MAX_LENGTH_MM = 100.0
@@ -48,6 +49,23 @@ DEFAULT_QR = 9.0
 FONT_CHOICES = (5.0, 6.0, 6.5)
 QR_CHOICES = (9.0, 10.0, 11.0)
 MIN_FONT_PT = 2.0
+# Respiro tecnico e folga minima do texto ate a linha da dobra, em milimetros.
+# A MESMA conta esta em frontend/src/labelMetrics.js.
+TEXT_SAFETY_MM = 0.05
+TEXT_MIN_FOLD_MM = 2.2
+LINE_HEIGHT_EM = 0.75
+
+# Avanco da Arial/Helsinki Bold em 1/1000 em, ASCII 32..126.
+# MESMA tabela de frontend/src/labelMetrics.js (LABEL_ADVANCES).
+LABEL_ADVANCES = [
+    278, 333, 474, 556, 556, 889, 722, 278, 333, 333, 389, 584, 278, 333, 278, 278,
+    556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611,
+    975, 722, 722, 722, 722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778,
+    667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 333, 278, 333, 584, 556,
+    333, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556, 278, 889, 611, 611,
+    611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584,
+]
+FALLBACK_ADVANCE = 556
 
 # Fita TZe: largura da fita, margem lateral e codigo do formato no P-touch.
 TAPES = {
@@ -147,6 +165,21 @@ def clean_origin(value: str) -> str:
     return f"{parts.scheme.lower()}://{parts.netloc}"
 
 
+def text_width_mm(text: str, pt: float) -> float:
+    """Largura real do texto em milimetros, pela tabela unica da Arial Bold."""
+    units = 0
+    for char in str(text or ""):
+        code = ord(char)
+        units += LABEL_ADVANCES[code - 32] if 32 <= code <= 126 else FALLBACK_ADVANCE
+    return (units / 1000.0) * pt * PT_TO_MM
+
+
+def font_cap_pt(tape: int, margin_mm: float, line_count: int = 5) -> float:
+    """Teto da letra pela altura: as 5 linhas precisam caber na fita."""
+    pitch_mm = (tape - margin_mm * 2) / max(1, line_count)
+    return math.floor((pitch_mm / (LINE_HEIGHT_EM * PT_TO_MM)) * 10 + 1e-9) / 10
+
+
 def _geometry(tape: int = DEFAULT_TAPE, length: float = DEFAULT_LENGTH,
               font: float = DEFAULT_FONT, qr: float = DEFAULT_QR) -> dict:
     tape, length = normalize(tape, length)
@@ -163,7 +196,8 @@ def _geometry(tape: int = DEFAULT_TAPE, length: float = DEFAULT_LENGTH,
     half_inner_mm = max(4.0, divider_mm - margin_mm - fold_gap_mm)
     divider_pt = length_pt / 2
     fold_gap_pt = fold_gap_mm * MM_TO_PT
-    text_left_pt = divider_pt + fold_gap_pt
+    # Texto com folga minima de 2,2 mm da dobra, como na previa web.
+    text_left_pt = divider_pt + TEXT_MIN_FOLD_MM * MM_TO_PT
     text_right_pt = length_pt - margin_mm * MM_TO_PT
     return {
         "tape": tape,
@@ -187,25 +221,25 @@ def _geometry(tape: int = DEFAULT_TAPE, length: float = DEFAULT_LENGTH,
         "qr_mm": qr_mm,
         "max_font_pt": font_pt,
         "min_font_pt": MIN_FONT_PT,
+        "height_cap_pt": font_cap_pt(tape, margin_mm),
     }
 
 
 def _uniform_font_pt(geo: dict, lines: list[str]) -> float:
-    """Uma fonte para as 5 linhas, partindo do tamanho pedido.
+    """Uma fonte para as 5 linhas, igual a previa web.
 
-    So encolhe se alguma linha nao cabe em 92% da metade direita. A fita de
-    12 ou 18 mm nao reduz mais o teto: era isso que deixava o texto miudo.
+    Parte do tamanho pedido (limitado pela altura da fita) e desce em passos
+    de 0,1 pt ate a linha mais larga caber na metade direita. Este numero vai
+    para o label.xml; a tela usa a mesma tabela e devolve o mesmo valor.
     """
-    width_mm = (geo["text_width_pt"] / MM_TO_PT) * 0.92
-    pt = float(geo["font_pt"])
-    for line in lines:
-        if line:
-            fit = width_mm / (len(line) * 0.5 * 0.3528)
-            if fit < pt:
-                pt = fit
-    if pt + 1e-9 >= float(geo["font_pt"]):
-        return float(geo["font_pt"])
-    return max(float(geo["min_font_pt"]), math.floor(pt * 10 + 1e-9) / 10)
+    available = max(0.0, geo["text_width_pt"] * PT_TO_MM - TEXT_SAFETY_MM)
+    cap = min(float(geo["font_pt"]), geo.get("height_cap_pt", geo["font_pt"]))
+    pt = math.floor(cap * 10 + 1e-9) / 10
+    while pt > float(geo["min_font_pt"]) and any(
+        text_width_mm(line, pt) > available for line in lines if line
+    ):
+        pt = round(pt - 0.1, 1)
+    return max(float(geo["min_font_pt"]), round(pt, 1))
 
 
 def _lines(cable: dict) -> list[str]:
@@ -276,7 +310,7 @@ def _text_object(geo: dict, lines: list[str]) -> str:
         f'orgSize="{org_size}" textColor="#000000" textPrintColorNumber="1"/>'
         "</text:ptFontInfo>"
         '<text:textControl control="FIXEDFRAME" clipFrame="false" aspectNormal="true" '
-        'shrink="true" autoLF="false" avoidImage="false"/>'
+        'shrink="false" autoLF="false" avoidImage="false"/>'
         '<text:textAlign horizontalAlignment="CENTER" verticalAlignment="CENTER" '
         'inLineAlignment="BASELINE"/>'
         f'<text:textStyle vertical="false" nullBlock="false" charSpace="0" lineSpace="0" '

@@ -3,8 +3,14 @@ from __future__ import annotations
 
 import csv
 import io
+import json
+import shutil
+import subprocess
 import xml.etree.ElementTree as ET
 import zipfile
+from pathlib import Path
+
+import pytest
 
 
 def test_interfaces_single_call(client):
@@ -328,7 +334,8 @@ def test_fold_geometry_is_symmetric_for_all_sizes(client):
         text = _object_style(root, "RackDoc texto")
         text_left = _pt_number(text.get("x"))
         text_right = text_left + _pt_number(text.get("width"))
-        assert text_left >= center + gap_pt - 0.05
+        # Folga minima do texto ate a dobra: 2,2 mm, igual a previa web.
+        assert text_left >= center + 2.2 * (72 / 25.4) - 0.05
         assert abs(text_right - (length_pt - margin_pt)) <= 0.08
         assert qr_right <= center <= text_left
         assert text_right <= length_pt + 0.05
@@ -374,8 +381,78 @@ def test_long_names_fit_without_ellipsis_and_keep_fold_gap():
     size = _pt_number(font.get("size"))
     assert 3.6 <= size <= 5.0
     text_style = _object_style(root, "RackDoc texto")
-    # 45 mm: meio em 22,5 mm e folga de 2,7 mm, texto em 25,2 mm.
-    assert abs(_pt_number(text_style.get("x")) - 25.2 * (72 / 25.4)) <= 0.1
+    # 45 mm: meio em 22,5 mm e folga minima de 2,2 mm, texto em 24,7 mm.
+    assert abs(_pt_number(text_style.get("x")) - 24.7 * (72 / 25.4)) <= 0.1
+
+
+METRICS_JS = Path(__file__).resolve().parents[2] / "frontend" / "src" / "labelMetrics.js"
+
+
+def _js_eval(body: str) -> dict:
+    """Roda a conta da previa (labelMetrics.js) no node e devolve o resultado."""
+    node = shutil.which("node")
+    if node is None or not METRICS_JS.exists():
+        pytest.skip("node ou frontend/src/labelMetrics.js indisponivel")
+    script = (
+        f"const m = await import({json.dumps(METRICS_JS.as_uri())});\n"
+        "const out = {};\n"
+        f"{body}\n"
+        "console.log(JSON.stringify(out));"
+    )
+    result = subprocess.run([node, "--input-type=module", "-e", script],
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+def test_text_metrics_table_matches_frontend():
+    from app import ptouch
+
+    data = _js_eval(
+        "out.advances = m.LABEL_ADVANCES;"
+        "out.width = m.textWidthMm('ldc-osa-mbt-sw05', 6);"
+    )
+    assert data["advances"] == ptouch.LABEL_ADVANCES
+    assert abs(data["width"] - ptouch.text_width_mm("ldc-osa-mbt-sw05", 6)) < 1e-9
+
+
+def test_short_cable_same_font_pt_on_screen_and_lbx():
+    from app import ptouch
+
+    cable = _sample_cable(
+        source={"device": "ldc-osa-fw01", "port": "Gi0/1"},
+        destination={"device": "ldc-osa-mbt-sw05", "port": "Gi0/2"},
+    )
+    lines = ptouch._lines(cable)
+    assert lines == ["ldc-osa-fw01", "Gi0/1", "<=>", "ldc-osa-mbt-sw05", "Gi0/2"]
+
+    geo = ptouch._geometry(24, 45)
+    width_mm = geo["text_width_pt"] * ptouch.PT_TO_MM
+    data = _js_eval(
+        f"const lines = {json.dumps(lines)};"
+        f"const width = {width_mm!r};"
+        "out.pts = [5, 6, 6.5].map((f) => m.fitFontPt("
+        "lines, width, f, 2, m.fontCapPt(24, 2)));"
+        "out.width6 = m.textWidthMm('ldc-osa-mbt-sw05', 6);"
+    )
+    screen = data["pts"]
+    assert screen == [5, 6, 6.1]
+
+    xml_pts = []
+    for font in (5, 6, 6.5):
+        root = ET.fromstring(ptouch.build_label_xml(
+            cable, 24, 45, "https://rackdoc.local", font=font, qr=9))
+        xml_pts.append(_pt_number(root.find(f".//{TEXT}fontExt").get("size")))
+        # A Brother nao pode encolher por cima do nosso numero.
+        assert root.find(f".//{TEXT}textControl").get("shrink") == "false"
+
+    assert xml_pts == screen
+    assert xml_pts == [5.0, 6.0, 6.1]
+
+    # Folga real do texto ate a linha tracejada em 45 x 24 mm: 2,2 mm de caixa
+    # mais o respiro que sobra na caixa (nunca menos que 2,2 mm).
+    fold6 = 2.2 + (width_mm - data["width6"]) / 2
+    assert fold6 >= 2.2
 
 
 def _csv_rows(payload: bytes) -> list[dict]:
@@ -418,10 +495,10 @@ def test_font_65_and_qr_11_stay_on_a_safe_cell(client):
         short, 24, 45, "https://rackdoc.local", font=6.5, qr=9))
     assert _pt_number(exact.find(f".//{TEXT}fontExt").get("size")) == 6.5
     assert exact.find(f".//{BARCODE}qrcodeStyle").get("cellSize") == "0.8pt"
-    # Fita de 12 mm nao reduz a letra pedida; so o QR desce de degrau.
+    # Fita de 12 mm: 6,5 pt nao cabe na altura das 5 linhas, desce para 6,0.
     narrow = ET.fromstring(ptouch.build_label_xml(
         short, 12, 45, "https://rackdoc.local", font=6.5, qr=11))
-    assert _pt_number(narrow.find(f".//{TEXT}fontExt").get("size")) == 6.5
+    assert _pt_number(narrow.find(f".//{TEXT}fontExt").get("size")) == 6.0
     assert narrow.find(f".//{BARCODE}qrcodeStyle").get("cellSize") == "0.4pt"
 
     qr = _object_style(root, "RackDoc QR")
