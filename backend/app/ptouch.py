@@ -125,18 +125,25 @@ def _geometry(tape: int = DEFAULT_TAPE, length: float = DEFAULT_LENGTH) -> dict:
     tape_cfg = TAPES[tape]
     tape_pt = tape_cfg["width_pt"]
     length_pt = length * MM_TO_PT
-    margin_mm = 1.6
-    qr_mm = min(tape * 0.84, length * 0.45)
-    gap_mm = max(0.7, tape * 0.04)
-    divider_mm = margin_mm + qr_mm + gap_mm
-    text_left_mm = divider_mm + max(0.7, tape * 0.035)
-    text_right_mm = length - margin_mm
+    # Etiqueta dobrada no meio, calibrada na regua do P-touch Editor:
+    # divisoria em 50% e folga de ~2,7 mm (45 mm), 3,0 mm (50 mm), 3,3 mm (55 mm).
+    margin_mm = 2.0
+    divider_mm = length / 2
+    fold_gap_mm = round(max(2.4, min(3.5, length * 0.06)), 2)
+    half_inner_mm = max(4.0, divider_mm - margin_mm - fold_gap_mm)
+    divider_pt = length_pt / 2
+    fold_gap_pt = fold_gap_mm * MM_TO_PT
+    text_left_pt = divider_pt + fold_gap_pt
+    text_right_pt = length_pt - margin_mm * MM_TO_PT
     if tape >= 24:
-        max_pt = 7.0
-    elif tape >= 18:
-        max_pt = 5.8
-    else:
         max_pt = 5.0
+        min_pt = 3.6
+    elif tape >= 18:
+        max_pt = 3.8
+        min_pt = 3.0
+    else:
+        max_pt = 2.8
+        min_pt = 2.2
     return {
         "tape": tape,
         "length": length,
@@ -147,13 +154,15 @@ def _geometry(tape: int = DEFAULT_TAPE, length: float = DEFAULT_LENGTH) -> dict:
         "background_y_pt": tape_cfg["margin_pt"],
         "background_height_pt": tape_pt - tape_cfg["margin_pt"] * 2,
         "format": tape_cfg["format"],
-        "qr_x_pt": margin_mm * MM_TO_PT,
-        "qr_y_pt": ((tape - qr_mm) / 2) * MM_TO_PT,
-        "qr_pt": qr_mm * MM_TO_PT,
-        "divider_pt": divider_mm * MM_TO_PT,
-        "text_left_pt": text_left_mm * MM_TO_PT,
-        "text_width_pt": max(4.0, text_right_mm - text_left_mm) * MM_TO_PT,
+        "fold_gap_mm": fold_gap_mm,
+        "fold_gap_pt": fold_gap_pt,
+        "half_inner_mm": half_inner_mm,
+        "half_inner_pt": half_inner_mm * MM_TO_PT,
+        "divider_pt": divider_pt,
+        "text_left_pt": text_left_pt,
+        "text_width_pt": text_right_pt - text_left_pt,
         "max_font_pt": max_pt,
+        "min_font_pt": min_pt,
     }
 
 
@@ -162,15 +171,16 @@ def _uniform_font_pt(geo: dict, lines: list[str]) -> float:
 
     Limitada pela altura util da fita e pela linha mais larga (estimativa de
     0,5 em por caractere em Helvetica bold; o P-touch ainda aplica shrink).
+    A largura util usa 92% da metade direita para manter o respiro da regua.
     """
     pitch_mm = (geo["tape"] - geo["margin_mm"] * 2) / max(1, len(lines))
     height_pt = (pitch_mm / 1.15) * (72 / 25.4)
-    width_mm = geo["text_width_pt"] / MM_TO_PT
+    width_mm = (geo["text_width_pt"] / MM_TO_PT) * 0.92
     pt = min(geo["max_font_pt"], height_pt)
     for line in lines:
         if line:
             pt = min(pt, width_mm / (len(line) * 0.5 * 0.3528))
-    return max(4.0, round(pt, 1))
+    return max(geo["min_font_pt"], round(pt, 1))
 
 
 def _lines(cable: dict) -> list[str]:
@@ -252,21 +262,55 @@ def _text_object(geo: dict, lines: list[str]) -> str:
     )
 
 
+# Degraus de modulo na PT-E550W (180 dpi = 0,4 pt por ponto). O Editor nao
+# obedece width/height: quantiza cellSize e desenha (modulos + margem branca)
+# a partir dele. Na regua, 0,8 pt da ~9 mm de quadrado escuro na fita de 24 mm;
+# 0,6 pt e 0,4 pt seguem a proporcao 24:18:12. A caixa posicionada inclui a
+# margem branca que o Editor coloca em volta (~41 celulas).
+_CELL_STEPS = (0.8, 0.6, 0.4)
+_QR_BOX_CELLS = 41
+
+
+def _cell_pt(geo: dict) -> float:
+    if geo["tape"] >= 24:
+        cell = 0.8
+    elif geo["tape"] >= 18:
+        cell = 0.6
+    else:
+        cell = 0.4
+    if _QR_BOX_CELLS * cell > geo["half_inner_pt"] * 0.85:
+        index = _CELL_STEPS.index(cell)
+        if index + 1 < len(_CELL_STEPS):
+            cell = _CELL_STEPS[index + 1]
+    return cell
+
+
+def _qr_box(geo: dict) -> dict:
+    cell = _cell_pt(geo)
+    box = _QR_BOX_CELLS * cell
+    left_start = max(TAPE_MARGIN_PT, geo["margin_mm"] * MM_TO_PT)
+    left_end = geo["divider_pt"] - geo["fold_gap_pt"]
+    left_center = (left_start + left_end) / 2
+    return {
+        "cell": cell,
+        "box": box,
+        "x": left_center - box / 2,
+        "y": (geo["tape_pt"] - box) / 2,
+    }
+
+
 def _qr_object(geo: dict, url: str) -> str:
-    # O P-touch Editor desenha o QR a partir deste objeto. O tamanho da celula
-    # acompanha a area do QR; uma URL de UUID usa ~45 modulos com quiet zone.
-    modules = 45 if len(url) <= 106 else 49
-    cell = geo["qr_pt"] / modules
+    box = _qr_box(geo)
+    cell = _pt(box["cell"])
     return (
         "<barcode:barcode>"
-        + _object_style(geo["qr_x_pt"], geo["qr_y_pt"], geo["qr_pt"], geo["qr_pt"],
-                        "RackDoc QR")
+        + _object_style(box["x"], box["y"], box["box"], box["box"], "RackDoc QR")
         + '<barcode:barcodeStyle protocol="QRCODE" lengths="'
         + str(len(url))
-        + '" zeroFill="false" barWidth="1.2pt" barRatio="1:3" humanReadable="false" '
+        + f'" zeroFill="false" barWidth="{cell}" barRatio="1:3" humanReadable="false" '
         'humanReadableAlignment="LEFT" checkDigit="true" autoLengths="false" '
         'margin="false" sameLengthBar="false" bearerBar="false"/>'
-        + f'<barcode:qrcodeStyle model="2" eccLevel="15%" cellSize="{_pt(cell)}" mbcs="932" '
+        + f'<barcode:qrcodeStyle model="2" eccLevel="15%" cellSize="{cell}" mbcs="932" '
         'removeCharKind="0" removeCharString="" joint="1" jointSpace="8" '
         'jointVertically="false" version="auto" changeVersionDrag="false"/>'
         f"<pt:data>{escape(url)}</pt:data>"

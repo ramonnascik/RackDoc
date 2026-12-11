@@ -248,3 +248,129 @@ def test_lbx_escapes_xml_special_characters():
     assert 'p&"1"' in text
     assert "sw>02" in text
     assert "A & B <x>" in "".join(ET.fromstring(archive.read("prop.xml")).itertext())
+
+
+# ---------------------------------------------------------------------------
+# Geometria simetrica para dobrar a etiqueta no meio
+# ---------------------------------------------------------------------------
+
+PT = "{http://schemas.brother.info/ptouch/2007/lbx/main}"
+STYLE = "{http://schemas.brother.info/ptouch/2007/lbx/style}"
+TEXT = "{http://schemas.brother.info/ptouch/2007/lbx/text}"
+
+
+def _pt_number(value: str) -> float:
+    return float(value.replace("pt", ""))
+
+
+def _object_style(root, name: str):
+    for style in root.iter(f"{PT}objectStyle"):
+        expanded = style.find(f"{PT}expanded")
+        if expanded is not None and expanded.get("objectName") == name:
+            return style
+    raise AssertionError(f"objeto {name!r} nao encontrado")
+
+
+BARCODE = "{http://schemas.brother.info/ptouch/2007/lbx/barcode}"
+
+# Regua do P-touch: 0,8 / 0,6 / 0,4 pt nas fitas 24 / 18 / 12 mm.
+_CELL_FOR_TAPE = {24: "0.8pt", 18: "0.6pt", 12: "0.4pt"}
+
+
+def _fold_gap_mm(length: float) -> float:
+    return round(max(2.4, min(3.5, length * 0.06)), 2)
+
+
+def test_fold_geometry_is_symmetric_for_all_sizes(client):
+    info = client.info
+    url = f"/api/connections/{info['connection_id']}/label.lbx"
+    cases = ((24, 45), (24, 50), (18, 50), (12, 65))
+    for tape, length in cases:
+        response = client.get(url, params={"width": tape, "length": length,
+                                           "origin": "https://rackdoc.local"})
+        assert response.status_code == 200, (tape, length)
+        root = ET.fromstring(_open_lbx(response.content).read("label.xml"))
+        paper = root.find(f".//{STYLE}paper")
+        length_pt = _pt_number(paper.get("height"))
+        tape_pt = _pt_number(paper.get("width"))
+        tape_margin = _pt_number(paper.get("marginLeft"))
+
+        divider = _object_style(root, "RackDoc divisoria")
+        center = _pt_number(divider.get("x")) + _pt_number(divider.get("width")) / 2
+        assert abs(center - length_pt / 2) <= 0.05, (tape, length, center)
+        assert abs(center / length_pt - 0.5) <= 0.001
+
+        gap_pt = _fold_gap_mm(length) * (72 / 25.4)
+        margin_pt = 2.0 * (72 / 25.4)
+
+        style = root.find(f".//{BARCODE}barcodeStyle")
+        qr_style = root.find(f".//{BARCODE}qrcodeStyle")
+        assert style.get("barWidth") == _CELL_FOR_TAPE[tape], (tape, length)
+        assert qr_style.get("cellSize") == _CELL_FOR_TAPE[tape], (tape, length)
+
+        qr = _object_style(root, "RackDoc QR")
+        qr_left = _pt_number(qr.get("x"))
+        qr_top = _pt_number(qr.get("y"))
+        qr_size = _pt_number(qr.get("width"))
+        qr_right = qr_left + qr_size
+        qr_bottom = qr_top + _pt_number(qr.get("height"))
+        assert abs(qr_size - _pt_number(qr.get("height"))) <= 0.05
+        # Caixa do QR (com a margem branca do Editor) cabe na metade esquerda.
+        assert qr_left >= 0
+        assert qr_right <= center - gap_pt + 0.05, (tape, length, qr_right, center - gap_pt)
+        left_start = max(5.6, margin_pt)
+        left_center = (left_start + (center - gap_pt)) / 2
+        assert abs((qr_left + qr_right) / 2 - left_center) <= 0.08
+        # Nao vaza a area imprimivel da fita.
+        assert qr_top >= tape_margin - 0.05
+        assert qr_bottom <= tape_pt - tape_margin + 0.05
+
+        text = _object_style(root, "RackDoc texto")
+        text_left = _pt_number(text.get("x"))
+        text_right = text_left + _pt_number(text.get("width"))
+        assert text_left >= center + gap_pt - 0.05
+        assert abs(text_right - (length_pt - margin_pt)) <= 0.08
+        assert qr_right <= center <= text_left
+        assert text_right <= length_pt + 0.05
+        assert tape_pt > 0
+
+
+def test_ruler_font_is_5pt_on_24mm_tape():
+    from app import ptouch
+
+    geo = ptouch._geometry(24, 45)
+    assert geo["max_font_pt"] == 5.0
+    assert geo["min_font_pt"] == 3.6
+    assert ptouch._geometry(18, 50)["max_font_pt"] == 3.8
+    assert ptouch._geometry(12, 50)["max_font_pt"] == 2.8
+    # Nomes curtos cabem no teto de 5 pt. O host longo da regua encolhe sozinho.
+    cable = _sample_cable(
+        source={"device": "fw01", "port": "ens192"},
+        destination={"device": "sw05", "port": "eth0"},
+    )
+    root = ET.fromstring(ptouch.build_label_xml(cable, 24, 45, "https://rackdoc.local"))
+    font = root.find(f".//{TEXT}fontExt")
+    assert _pt_number(font.get("size")) == 5.0
+    assert ptouch._cell_pt(ptouch._geometry(24, 30)) == 0.6
+
+
+def test_long_names_fit_without_ellipsis_and_keep_fold_gap():
+    from app import ptouch
+
+    cable = _sample_cable(
+        source={"device": "ldc-osa-srv-vmhost01", "port": "TenGigabitEthernet1/0/1"},
+        destination={"device": "ldc-osa-mbt-sw05", "port": "FortyGigabitEthernet1/1/1"},
+    )
+    root = ET.fromstring(ptouch.build_label_xml(cable, 24, 45, "https://rackdoc.local"))
+    text = "".join(root.itertext())
+    for name in ("ldc-osa-srv-vmhost01", "TenGigabitEthernet1/0/1",
+                 "ldc-osa-mbt-sw05", "FortyGigabitEthernet1/1/1"):
+        assert name in text
+    assert "…" not in text
+    font = root.find(f".//{TEXT}fontExt")
+    size = _pt_number(font.get("size"))
+    assert 3.6 <= size <= 5.0
+    text_style = _object_style(root, "RackDoc texto")
+    # 45 mm: meio em 22,5 mm e folga de 2,7 mm, texto em 25,2 mm.
+    assert abs(_pt_number(text_style.get("x")) - 25.2 * (72 / 25.4)) <= 0.1
+

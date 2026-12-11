@@ -3,7 +3,7 @@
 import QRCode from 'qrcode';
 
 export const TAPE_WIDTHS = [12, 18, 24];
-export const LENGTH_PRESETS = [45, 55, 65];
+export const LENGTH_PRESETS = [45, 50, 55, 65];
 export const DEFAULT_TAPE = 24;
 export const DEFAULT_LENGTH = 45;
 export const MIN_LENGTH = 30;
@@ -43,21 +43,27 @@ export function normalizeTape(value) {
 
 // Geometria unica para tela, SVG, PNG 300 DPI, print CSS e .lbx.
 // `tape` e a largura da fita TZe (altura da etiqueta); `length` e o corte.
+// A etiqueta dobra no meio: a divisoria fica em 50% e cada metade reserva uma
+// folga (foldGap) para o texto e o QR nao encostarem na dobra.
+// O quadrado escuro do QR segue a regua do P-touch: 9 mm na fita de 24 mm,
+// e a mesma proporcao (6,75 mm / 4,5 mm) nas fitas de 18 e 12 mm.
 export function labelGeometry(tapeMm = DEFAULT_TAPE, lengthMm = DEFAULT_LENGTH) {
   const tape = normalizeTape(tapeMm);
   const length = clampLength(lengthMm);
-  const margin = 1.6;
-  // QR ocupa 84% da altura da fita, mas nunca mais que 45% do comprimento.
-  const qr = Math.min(tape * 0.84, length * 0.45);
-  const gap = Math.max(0.7, tape * 0.04);
-  const divider = margin + qr + gap;
-  const textLeft = divider + Math.max(0.7, tape * 0.035);
+  const margin = 2.0;
+  const divider = length / 2;
+  const foldGap = Math.max(2.4, Math.min(3.5, Number((length * 0.06).toFixed(2))));
+  const halfInner = Math.max(4, divider - margin - foldGap);
+  const qr = Math.min(9 * (tape / 24), halfInner * 0.75);
+  const qrCenterX = (margin + (divider - foldGap)) / 2;
+  const textLeft = divider + foldGap;
   const textRight = length - margin;
-  const maxPt = tape >= 24 ? 7 : tape >= 18 ? 5.8 : 5;
-  const minPt = tape >= 24 ? 4.5 : tape >= 18 ? 3.8 : 3.2;
+  const maxPt = tape >= 24 ? 5 : tape >= 18 ? 3.8 : 2.8;
+  const minPt = tape >= 24 ? 3.6 : tape >= 18 ? 3.0 : 2.2;
   return {
-    tape, length, margin, qr, qrX: margin, qrY: (tape - qr) / 2,
-    divider, textLeft, textRight, textWidth: Math.max(4, textRight - textLeft),
+    tape, length, margin, divider, foldGap, halfInner, qr,
+    qrX: qrCenterX - qr / 2, qrY: (tape - qr) / 2,
+    textLeft, textRight, textWidth: textRight - textLeft,
     maxPt, minPt,
     pxW: Math.round((length / 25.4) * 300),
     pxH: Math.round((tape / 25.4) * 300),
@@ -81,17 +87,18 @@ let measureCtx = null;
 function measure(text, pt) {
   if (typeof document === 'undefined') return text.length * pt * 0.55 * PT_TO_MM;
   measureCtx = measureCtx || document.createElement('canvas').getContext('2d');
-  measureCtx.font = `${pt}pt Arial, Helvetica, sans-serif`;
+  measureCtx.font = `700 ${pt}pt Arial, Helvetica, sans-serif`;
   return measureCtx.measureText(text).width * (25.4 / 96);
 }
 
 // Reduz so a linha que nao cabe, ate o piso legivel; depois aplica reticencias.
-export function fitLine(text, availMm, { minPt = 4.5, maxPt = 7 } = {}) {
+export function fitLine(text, availMm, { minPt = 3.6, maxPt = 5 } = {}) {
+  const limit = availMm * 0.92;
   for (let pt = maxPt; pt >= minPt; pt -= 0.1) {
-    if (measure(text, pt) <= availMm) return { text, pt: Number(pt.toFixed(1)) };
+    if (measure(text, pt) <= limit) return { text, pt: Number(pt.toFixed(1)) };
   }
   let cut = text;
-  while (cut.length > 4 && measure(cut + '…', minPt) > availMm) cut = cut.slice(0, -1);
+  while (cut.length > 4 && measure(cut + '…', minPt) > limit) cut = cut.slice(0, -1);
   return { text: cut === text ? text : cut + '…', pt: minPt };
 }
 
@@ -103,10 +110,11 @@ export function layoutLines(cable, geo, options = {}) {
   const lines = labelLines(cable, options);
   const pitchMm = (geo.tape - geo.margin * 2) / lines.length;
   const heightPt = (pitchMm / 1.15) * (72 / 25.4);
+  const limit = geo.textWidth * 0.92;
   let pt = Math.min(geo.maxPt, heightPt);
   for (const line of lines) {
     let fit = pt;
-    while (fit > geo.minPt && measure(line, fit) > geo.textWidth) fit -= 0.1;
+    while (fit > geo.minPt && measure(line, fit) > limit) fit -= 0.1;
     pt = Math.min(pt, fit);
   }
   pt = Math.max(geo.minPt, Number(pt.toFixed(1)));
@@ -114,9 +122,9 @@ export function layoutLines(cable, geo, options = {}) {
     pt,
     pitchMm,
     lines: lines.map((line) => {
-      if (measure(line, pt) <= geo.textWidth) return line;
+      if (measure(line, pt) <= limit) return line;
       let cut = line;
-      while (cut.length > 4 && measure(cut + '…', pt) > geo.textWidth) cut = cut.slice(0, -1);
+      while (cut.length > 4 && measure(cut + '…', pt) > limit) cut = cut.slice(0, -1);
       return cut === line ? line : `${cut}…`;
     }),
   };
@@ -131,16 +139,17 @@ function qrGroup(payload, geo) {
   const qr = QRCode.create(payload || 'rackdoc', { errorCorrectionLevel: 'M' });
   const size = qr.modules.size;
   const data = qr.modules.data;
-  const quiet = 4;
-  const scale = geo.qr / (size + quiet * 2);
+  // geo.qr e o quadrado escuro, sem a quiet zone. A margem branca fica
+  // no fundo da etiqueta; entra-la na escala encolheria o QR abaixo da regua.
+  const scale = geo.qr / size;
   let d = '';
   for (let row = 0; row < size; row += 1) {
     for (let col = 0; col < size; col += 1) {
       if (data[row * size + col]) d += `M${col} ${row}h1v1h-1z`;
     }
   }
-  const x = geo.qrX + quiet * scale;
-  const y = geo.qrY + quiet * scale;
+  const x = geo.qrX;
+  const y = geo.qrY;
   return `<g transform="translate(${x.toFixed(3)} ${y.toFixed(3)}) scale(${scale.toFixed(4)})" `
     + `shape-rendering="crispEdges"><path d="${d}" fill="#000000"/></g>`;
 }
@@ -157,7 +166,7 @@ export function buildLabelSVG(cable, {
     const y = geo.margin + layout.pitchMm * (index + 0.5);
     const escaped = line.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     return `<text x="${((geo.textLeft + geo.textRight) / 2).toFixed(3)}" y="${y.toFixed(3)}" `
-      + `font-family="Arial, Helvetica, sans-serif" font-size="${fontMm.toFixed(3)}" `
+      + `font-family="Arial, Helvetica, sans-serif" font-weight="700" font-size="${fontMm.toFixed(3)}" `
       + `text-anchor="middle" dominant-baseline="central" fill="#000000">${escaped}</text>`;
   }).join('');
 

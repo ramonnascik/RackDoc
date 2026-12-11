@@ -330,7 +330,7 @@ Cada conexão pode gerar uma etiqueta com QR Code apontando para a página públ
 serviços externos), em preto sobre branco, legível mesmo no tema escuro.
 
 - **Fita TZe:** 12, 18 ou 24 mm (padrão 24 mm).
-- **Comprimento:** 45 mm (padrão), 55 mm, 65 mm ou um valor livre entre 30 e 100 mm.
+- **Comprimento:** 45 mm (padrão), 50 mm, 55 mm, 65 mm ou um valor livre entre 30 e 100 mm.
 - **Conteúdo:** QR à esquerda, divisória tracejada e as cinco linhas centralizadas
   (equipamento/porta de origem, `<=>`, equipamento/porta de destino). Cada linha se
   ajusta à largura disponível e só usa reticências no limite legível.
