@@ -1,10 +1,12 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import Response
 from sqlalchemy.orm import Session
 from sqlalchemy import or_
 from app.core.database import get_db
-from app.models import Device, DeviceInterface, VirtualMachine, Connection, Rack, AuditLog, Manufacturer, DeviceModel, IPAddress, IPBlock, VLAN, DeviceModelInterface
+from app.models import Device, DeviceInterface, VirtualMachine, Connection, Rack, Room, Site, AuditLog, Manufacturer, DeviceModel, IPAddress, IPBlock, VLAN, DeviceModelInterface
 from app.schemas.inventory import DeviceIn,DeviceOut,InterfaceIn,InterfaceOut,VMIn,VMOut,ConnectionIn,ConnectionOut
 from app.api.deps import get_current_user,require_csrf
+from app import ptouch
 router=APIRouter(tags=['Inventário'])
 def write_user(user):
     if user.role not in ('admin','support'): raise HTTPException(403,'Seu perfil permite somente consulta')
@@ -123,6 +125,9 @@ def delete_device(oid:int,db:Session=Depends(get_db),user=Depends(get_current_us
 import re as _re
 def natural_key(name):
     return [int(t) if t.isdigit() else t.lower() for t in _re.split(r'(\d+)',name or '')]
+@router.get('/interfaces',response_model=list[InterfaceOut])
+def all_interfaces(db:Session=Depends(get_db),user=Depends(get_current_user)):
+    return sorted(db.query(DeviceInterface).all(),key=lambda i:(i.device_id,natural_key(i.name)))
 @router.get('/devices/{oid}/interfaces',response_model=list[InterfaceOut])
 def interfaces(oid:int,db:Session=Depends(get_db),user=Depends(get_current_user)):
     if not db.get(Device,oid):raise HTTPException(404,'Equipamento não encontrado')
@@ -172,17 +177,91 @@ def delete_vm(oid:int,db:Session=Depends(get_db),user=Depends(get_current_user),
         if addr: addr.vm_id=None; addr.status='available'
     audit(db,user,'delete','vm',oid);db.delete(obj);db.commit()
 
+def device_location(db,device):
+    if not device: return {'site':None,'room':None,'rack':None,'u_position':None,'size_u':None}
+    rack=db.get(Rack,device.rack_id) if device.rack_id else None
+    room=db.get(Room,rack.room_id) if rack and rack.room_id else None
+    site=db.get(Site,room.site_id) if room else None
+    legacy_room=(rack.room or None) if rack else None
+    return {'site':site.name if site else None,
+            'room':room.name if room else legacy_room,
+            'rack':rack.name if rack else None,
+            'u_position':device.u_position,
+            'size_u':device.size_u}
+
 @router.get('/public/connections/{token}')
 def public_connection(token:str,db:Session=Depends(get_db)):
-    from fastapi.responses import JSONResponse
     obj=db.query(Connection).filter_by(public_token=token).first()
     if not obj: raise HTTPException(404,'QR Code de conexão não encontrado')
     a=db.get(DeviceInterface,obj.source_interface_id); b=db.get(DeviceInterface,obj.destination_interface_id)
     da=db.get(Device,a.device_id) if a else None; dbb=db.get(Device,b.device_id) if b else None
-    return {'id':obj.id,'label':obj.label,'medium':obj.medium,'notes':obj.notes,'path':[{'device':da.name if da else '—','port':a.name if a else '—'},{'device':dbb.name if dbb else '—','port':b.name if b else '—'}]}
+    path=[{'device':da.name if da else '—','port':a.name if a else '—',**device_location(db,da)},
+          {'device':dbb.name if dbb else '—','port':b.name if b else '—',**device_location(db,dbb)}]
+    return {'id':obj.id,'label':obj.label,'medium':obj.medium,'notes':obj.notes,'path':path}
 
 @router.get('/connections',response_model=list[ConnectionOut])
 def connections(db:Session=Depends(get_db),user=Depends(get_current_user)):return db.query(Connection).order_by(Connection.id.desc()).all()
+
+def _label_origin(request:Request,origin:str)->str:
+    if origin:
+        try: return ptouch.clean_origin(origin)
+        except ValueError as exc: raise HTTPException(400,f'Origem inválida para a etiqueta: {exc}')
+    return ptouch.clean_origin(str(request.base_url))
+
+MAX_BATCH_CONNECTIONS=500
+
+def _cables_for_labels(db:Session,objects:list[Connection])->list[dict]:
+    """Monta os cabos com 3 consultas no total, sem 4 db.get por conexão."""
+    if not objects: return []
+    interface_ids={iid for obj in objects for iid in (obj.source_interface_id,obj.destination_interface_id)}
+    interfaces={i.id:i for i in db.query(DeviceInterface).filter(DeviceInterface.id.in_(interface_ids)).all()}
+    device_ids={i.device_id for i in interfaces.values()}
+    devices={d.id:d for d in db.query(Device).filter(Device.id.in_(device_ids)).all()}
+    def side(interface_id):
+        interface=interfaces.get(interface_id)
+        device=devices.get(interface.device_id) if interface else None
+        return {'device':device.name if device else '—','port':interface.name if interface else '—'}
+    return [{'id':obj.id,'label':obj.label,'medium':obj.medium,'public_token':obj.public_token,
+             'source':side(obj.source_interface_id),'destination':side(obj.destination_interface_id)}
+            for obj in objects]
+
+def _cable_for_label(db:Session,obj:Connection)->dict:
+    return _cables_for_labels(db,[obj])[0]
+
+@router.get('/connections/{oid}/label.lbx')
+def connection_label_lbx(oid:int,request:Request,width:float=24,length:float|None=None,size:str='',origin:str='',
+                         font:float=5,qr:float=9,
+                         db:Session=Depends(get_db),user=Depends(get_current_user)):
+    obj=db.get(Connection,oid)
+    if not obj: raise HTTPException(404,'Conexão não encontrada')
+    cable=_cable_for_label(db,obj)
+    tape,length_mm=ptouch.normalize(width,length if length is not None else (size or 45))
+    data=ptouch.build_lbx(cable,tape,length_mm,_label_origin(request,origin),font,qr)
+    filename=ptouch.label_filename(cable,tape,length_mm)
+    return Response(data,media_type='application/octet-stream',
+                    headers={'Content-Disposition':f'attachment; filename="{filename}"'})
+
+@router.get('/connections/labels/ptouch-batch.zip')
+def connection_labels_ptouch_batch(request:Request,ids:str='',q:str='',width:float=24,length:float|None=None,
+                                   size:str='',origin:str='',font:float=5,qr:float=9,
+                                   db:Session=Depends(get_db),user=Depends(get_current_user)):
+    tape,length_mm=ptouch.normalize(width,length if length is not None else (size or 45))
+    query=db.query(Connection)
+    wanted={int(x) for x in ids.split(',') if x.strip().isdigit()}
+    if wanted: query=query.filter(Connection.id.in_(wanted))
+    cables=_cables_for_labels(db,query.order_by(Connection.id).all())
+    term=(q or '').strip().lower()
+    if term:
+        cables=[c for c in cables if term in ' '.join(str(v) for side in ('source','destination')
+                for v in (c[side]['device'],c[side]['port'])).lower()
+                or term in str(c['label']).lower() or term in str(c['medium']).lower()]
+    if not cables: raise HTTPException(404,'Nenhuma conexão encontrada para as etiquetas')
+    if len(cables)>MAX_BATCH_CONNECTIONS:
+        raise HTTPException(400,f'O lote aceita no máximo {MAX_BATCH_CONNECTIONS} conexões por requisição; refine a busca ou selecione menos cabos')
+    data=ptouch.build_batch_zip(cables,tape,length_mm,_label_origin(request,origin),font,qr)
+    return Response(data,media_type='application/zip',
+                    headers={'Content-Disposition':f'attachment; filename="rackdoc-ptouch-lote-{length_mm:g}x{tape}mm.zip"'})
+
 @router.post('/connections',response_model=ConnectionOut,status_code=201)
 def create_connection(data:ConnectionIn,db:Session=Depends(get_db),user=Depends(get_current_user),_:None=Depends(require_csrf)):
     write_user(user)
